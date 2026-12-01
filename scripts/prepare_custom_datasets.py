@@ -344,7 +344,7 @@ def prepare_custom_datasets(
         positives.extend(_collect_voc_source(Path(vdir), idx, stats))
 
     negatives: list[dict] = []
-    if negatives_dir and Path(negatives_dir).is_dir():
+    if negatives_dir and Path(negatives_dir).is_dir() and negative_ratio > 0:
         neg_candidates = [
             p
             for p in sorted(Path(negatives_dir).rglob("*"))
@@ -386,7 +386,10 @@ def prepare_custom_datasets(
         s_negs = 0
         for idx, item in enumerate(items):
             src_img = Path(item["image_path"])
-            dest_stem = f"{src_img.stem}_{idx:05d}" if (img_out / src_img.name).exists() else src_img.stem
+            has_collision = (lbl_out / f"{src_img.stem}.txt").exists() or any(
+                img_out.glob(f"{src_img.stem}.*")
+            )
+            dest_stem = f"{src_img.stem}_{idx:05d}" if has_collision else src_img.stem
             shutil.copy2(src_img, img_out / f"{dest_stem}{src_img.suffix.lower()}")
             lbl_lines = []
             for cid, xc, yc, bw, bh in item["boxes"]:

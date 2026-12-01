@@ -144,6 +144,9 @@ def init_db(engine: Engine | None = None) -> None:
     if target.dialect.name == "sqlite":
         with target.begin() as conn:
             _ensure_sqlite_columns(conn, "violations", {"source_hash": "VARCHAR(64)"})
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_violations_source_hash ON violations (source_hash)"
+            )
             _ensure_sqlite_columns(
                 conn,
                 "evidence",

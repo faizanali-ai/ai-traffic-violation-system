@@ -161,7 +161,11 @@ def run_batched_roi_models(
     if not crops:
         return []
     with INFERENCE_LOCK:
-        custom_preds = custom_model(crops, conf=0.25, verbose=False)
+        custom_preds = (
+            custom_model(crops, conf=0.25, verbose=False)
+            if custom_model is not None
+            else [None] * len(crops)
+        )
         verify_preds = (
             verify_model(crops, conf=0.25, verbose=False)
             if verify_model is not None
@@ -172,7 +176,7 @@ def run_batched_roi_models(
         helmets: list[tuple[list[float], float]] = []
         plates: list[list[float]] = []
         v_list: list[tuple[str, float, list[float]]] = []
-        if c_res.boxes is not None and len(c_res.boxes) > 0:
+        if c_res is not None and c_res.boxes is not None and len(c_res.boxes) > 0:
             for b, cid, cf in zip(
                 c_res.boxes.xyxy.cpu().numpy(),
                 c_res.boxes.cls.cpu().numpy().astype(int),

@@ -183,7 +183,7 @@ def render_records_tab(engine: Any, clear_zip_cache_fn: Callable[[], None]) -> N
 
 def render_evidence_tab(
     engine: Any,
-    cached_zip_fn: Callable[[str, str, str, str, str], bytes],
+    cached_zip_fn: Callable[[str, str, str, str, str, str], bytes],
     clear_zip_cache_fn: Callable[[], None],
 ) -> None:
     """Render forensic evidence bundle inspection, video clip playback, and ZIP export."""
@@ -228,6 +228,7 @@ def render_evidence_tab(
         plate,
         viol["timestamp"],
         ev.get("image_path") or "",
+        ev.get("video_sha256") or "",
     )
 
     hdr_l, hdr_r = st.columns([3.0, 1.5])
@@ -610,7 +611,10 @@ def render_evaluation_tab(
             with st.spinner(
                 f"Evaluating custom helmet/plate/motorcyclist model across `{bench_split}` split..."
             ):
-                st.session_state["bench_result"] = run_dataset_benchmark(bench_dir)
+                try:
+                    st.session_state["bench_result"] = run_dataset_benchmark(bench_dir)
+                except FileNotFoundError as exc:
+                    st.warning(f"Benchmark dataset unavailable: {exc}")
 
         bench = st.session_state.get("bench_result")
         if bench:

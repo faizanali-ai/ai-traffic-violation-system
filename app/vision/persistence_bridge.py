@@ -11,16 +11,22 @@ from sqlalchemy import Engine
 from app.config import PLATE_RECOGNIZER_API_KEY
 from app.db.database import (
     EVENT_ID_LOCK,
+    _compute_file_sha256,
     create_violation_with_evidence,
     get_session,
     next_event_id,
     resolve_duplicate_violation,
     upsert_vehicle,
 )
-from app.db.models import utcnow_naive
+from app.db.models import Evidence, utcnow_naive
 from app.vision.anpr import recognize_plate
 from app.vision.associator import _person_fits_motorcycle
-from app.vision.evidence import apply_privacy_blur, draw_annotations, save_evidence_artifacts
+from app.vision.evidence import (
+    apply_privacy_blur,
+    draw_annotations,
+    encode_evidence_clip_for_event,
+    save_evidence_artifacts,
+)
 from app.vision.pipeline_common import get_proc_hook
 
 
@@ -185,6 +191,7 @@ def _persist_violation(
 
     ts_now = utcnow_naive()
     ts_str = ts_now.strftime("%Y-%m-%d %H:%M:%S")
+    pending_clip_event_id: str | None = None
     with EVENT_ID_LOCK, get_session(engine) as s:
         upsert_vehicle(
             s,
@@ -218,6 +225,7 @@ def _persist_violation(
             return event_summary, float(anpr_res["latency_ms"]), False
 
         event_id = next_event_id(s)
+        defer_clip = clip_executor is not None and len(rolling_frames) >= 2
         artifacts = save_evidence_artifacts(
             event_id=event_id,
             raw_frame=raw_frame,
@@ -230,6 +238,7 @@ def _persist_violation(
             rolling_frames=rolling_frames,
             fps=fps,
             clip_executor=clip_executor,
+            defer_clip_submit=defer_clip,
         )
         v = create_violation_with_evidence(
             s,
@@ -250,6 +259,8 @@ def _persist_violation(
             source_hash=source_hash,
             timestamp=ts_now,
         )
+        if defer_clip:
+            pending_clip_event_id = event_id
         event_summary = {
             "event_id": v.event_id,
             "vehicle_id": v.vehicle_id,
@@ -259,4 +270,19 @@ def _persist_violation(
             "timestamp": ts_str,
             "image_path": artifacts["image_path"],
         }
+
+    if pending_clip_event_id is not None and clip_executor is not None:
+        frames_copy = list(rolling_frames)
+
+        def _encode_and_hash() -> None:
+            clip_out = encode_evidence_clip_for_event(pending_clip_event_id, frames_copy, fps)
+            clip_sha = _compute_file_sha256(clip_out)
+            with get_session(engine) as s:
+                ev_row = s.query(Evidence).filter(Evidence.event_id == pending_clip_event_id).one_or_none()
+                if ev_row is not None:
+                    ev_row.video_path = clip_out
+                    ev_row.video_sha256 = clip_sha
+
+        clip_executor.submit(_encode_and_hash)
+
     return event_summary, float(anpr_res["latency_ms"]), True

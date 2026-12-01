@@ -49,7 +49,7 @@ from app.vision.pipeline_common import (
     resize_to_max_edge,
     run_batched_roi_models,
 )
-from app.vision.violation_engine import fuse_helmet_evidence
+from app.vision.violation_engine import box_ioa, fuse_helmet_evidence
 
 
 def _encode_crop_jpeg(crop_bgr: np.ndarray | None) -> bytes | None:
@@ -268,9 +268,11 @@ def process_single_image(
         det = coco_det_model(
             frame, classes=[0, 1, 2, 3, 5, 7], conf=conf_threshold, iou=0.50, verbose=False
         )[0]
-        full_custom = custom_model(
-            frame, conf=max(0.25, conf_threshold * 0.8), iou=0.50, verbose=False
-        )[0]
+        full_custom = (
+            custom_model(frame, conf=max(0.25, conf_threshold * 0.8), iou=0.50, verbose=False)[0]
+            if custom_model is not None
+            else None
+        )
 
     vehicles, persons, _ = extract_coco_detections(det, has_track_ids=False)
     motorcycles = [v for v in vehicles if v["vehicle_type"] == "Motorcycle"]
@@ -295,7 +297,7 @@ def process_single_image(
     all_motorcyclists: list[tuple[list[float], float]] = []
     raw_motorcyclists: list[tuple[list[float], float]] = []
     matched_rider_boxes = [r["bbox"] for it in assoc_list for r in it["riders"]]
-    if full_custom.boxes is not None and len(full_custom.boxes) > 0:
+    if full_custom is not None and full_custom.boxes is not None and len(full_custom.boxes) > 0:
         for b, cid, cf in zip(
             full_custom.boxes.xyxy.cpu().numpy(),
             full_custom.boxes.cls.cpu().numpy().astype(int),
@@ -305,18 +307,20 @@ def process_single_image(
             cname = raw_cname.lower()
             bbox = [float(x) for x in b]
             h_lbl = classify_helmet_label(raw_cname)
-            if cname in ("helmet", "no_helmet", "license_plate", "motorcyclist"):
-                class_counts[cname] = class_counts.get(cname, 0) + 1
             if h_lbl == "helmet":
+                class_counts["helmet"] = class_counts.get("helmet", 0) + 1
                 extra_boxes.append({"bbox": bbox, "label": "helmet", "conf": float(cf), "kind": "helmet"})
                 full_helmet_boxes.append((bbox, float(cf)))
             elif h_lbl == "no_helmet":
+                class_counts["no_helmet"] = class_counts.get("no_helmet", 0) + 1
                 extra_boxes.append({"bbox": bbox, "label": "no_helmet", "conf": float(cf), "kind": "violation"})
                 full_no_helmet_boxes.append((bbox, float(cf)))
             elif "plate" in cname:
+                class_counts["license_plate"] = class_counts.get("license_plate", 0) + 1
                 extra_boxes.append({"bbox": bbox, "label": cname, "conf": float(cf), "kind": cname})
                 full_plate_boxes.append(bbox)
-            elif cname == "motorcyclist":
+            elif "motorcyclist" in cname:
+                class_counts["motorcyclist"] = class_counts.get("motorcyclist", 0) + 1
                 all_motorcyclists.append((bbox, float(cf)))
                 already_covered = any(
                     box_iou(bbox, m["bbox"]) >= 0.15 for m in motorcycles
@@ -393,8 +397,8 @@ def process_single_image(
         else:
             extra_helmets = list(helmets)
             for hb, hc in full_helmet_boxes:
-                if box_iou(hb, bike["bbox"]) >= 0.02 or any(
-                    box_iou(hb, mb) >= 0.05 and box_iou(mb, bike["bbox"]) >= 0.15
+                if box_ioa(hb, bike["bbox"]) >= 0.50 or any(
+                    box_ioa(hb, mb) >= 0.50 and box_iou(mb, bike["bbox"]) >= 0.15
                     for mb, _ in all_motorcyclists
                 ):
                     extra_helmets.append(
@@ -406,7 +410,7 @@ def process_single_image(
 
         frame_plates = [[p[0] + rx1, p[1] + ry1, p[2] + rx1, p[3] + ry1] for p in plates]
         for fp in full_plate_boxes:
-            if box_iou(fp, bike["bbox"]) >= 0.05:
+            if box_ioa(fp, bike["bbox"]) >= 0.50:
                 frame_plates.append(fp)
 
         _finalize_image_motorcycle(
@@ -457,12 +461,12 @@ def process_single_image(
         local_helmets = [
             ([hb[0] - mx1, hb[1] - my1_pad, hb[2] - mx1, hb[3] - my1_pad], hc)
             for hb, hc in full_helmet_boxes
-            if box_iou(hb, mbox) >= 0.05
+            if box_ioa(hb, mbox) >= 0.50
         ]
         v_list: list[tuple[str, float, list[float]]] = [
             ("no_helmet", nhc, [nhb[0] - mx1, nhb[1] - my1_pad, nhb[2] - mx1, nhb[3] - my1_pad])
             for nhb, nhc in full_no_helmet_boxes
-            if box_iou(nhb, mbox) >= 0.05
+            if box_ioa(nhb, mbox) >= 0.50
         ]
         if verify_model is not None:
             with INFERENCE_LOCK:
@@ -500,7 +504,7 @@ def process_single_image(
             verdict = _evaluate_unassociated_helmet(local_helmets, v_list)
         violations_for_bike, helmet_status = _evaluate_bike_compliance(len(riders), verdict)
 
-        m_plates = [fp for fp in full_plate_boxes if box_iou(fp, mbox) >= 0.05]
+        m_plates = [fp for fp in full_plate_boxes if box_ioa(fp, mbox) >= 0.50]
         _finalize_image_motorcycle(
             frame=frame,
             src_stem=src.stem,

@@ -189,26 +189,48 @@ def generate_indian_plates_dataset(
                 real_rows.append((p, txt))
 
     real_cnt = 0
-    for r_idx, (src_p, txt) in enumerate(real_rows):
-        img = cv2.imread(str(src_p))
-        if img is None or img.size == 0:
-            continue
-        resized = cv2.resize(img, (140, 70), interpolation=cv2.INTER_CUBIC)
-        for rep in range(max(1, real_upsample)):
-            rel_path = f"images/real_{r_idx:05d}_{rep}.jpg"
-            cv2.imwrite(str(out / rel_path), resized)
-            records.append((rel_path, txt, True))
-        real_cnt += 1
+    real_records: list[tuple[str, str, bool]] = []
+    # Split real crops BEFORE upsampling so identical copies never leak into val/test
+    rng.shuffle(real_rows)
+    rn = len(real_rows)
+    rn_val = max(1, int(rn * 0.10)) if rn >= 10 else 0
+    rn_test = max(1, int(rn * 0.10)) if rn >= 10 else 0
+    real_train_rows = real_rows[: rn - rn_val - rn_test]
+    real_val_rows = real_rows[rn - rn_val - rn_test : rn - rn_test]
+    real_test_rows = real_rows[rn - rn_test :] if rn_test else []
+
+    real_split_records: dict[str, list[tuple[str, str, bool]]] = {"train": [], "val": [], "test": []}
+    for split_name, subset, reps in (
+        ("train", real_train_rows, max(1, real_upsample)),
+        ("val", real_val_rows, 1),
+        ("test", real_test_rows, 1),
+    ):
+        for src_p, txt in subset:
+            img = cv2.imread(str(src_p))
+            if img is None or img.size == 0:
+                continue
+            resized = cv2.resize(img, (140, 70), interpolation=cv2.INTER_CUBIC)
+            r_idx = real_cnt
+            real_cnt += 1
+            for rep in range(reps):
+                rel_path = f"images/real_{r_idx:05d}_{rep}.jpg"
+                cv2.imwrite(str(out / rel_path), resized)
+                rec = (rel_path, txt, True)
+                real_split_records[split_name].append(rec)
+                real_records.append(rec)
 
     rng.shuffle(records)
     n = len(records)
     n_val = max(1, int(n * 0.10)) if n >= 10 else 0
     n_test = max(1, int(n * 0.10)) if n >= 10 else 0
     split_map = {
-        "train": records[: n - n_val - n_test],
-        "val": records[n - n_val - n_test : n - n_test],
-        "test": records[n - n_test :] if n_test else [],
+        "train": records[: n - n_val - n_test] + real_split_records["train"],
+        "val": records[n - n_val - n_test : n - n_test] + real_split_records["val"],
+        "test": (records[n - n_test :] if n_test else []) + real_split_records["test"],
     }
+    for s_rows in split_map.values():
+        rng.shuffle(s_rows)
+    all_records = records + real_records
 
     def _write_csv(path: Path, rows: list[tuple[str, str, bool]]) -> None:
         with path.open("w", newline="", encoding="utf-8") as f:
@@ -217,7 +239,7 @@ def generate_indian_plates_dataset(
             for rel_p, txt, _ in rows:
                 writer.writerow([rel_p, txt])
 
-    _write_csv(out / "annotations.csv", records)
+    _write_csv(out / "annotations.csv", all_records)
     for split_name, rows in split_map.items():
         _write_csv(out / f"{split_name}_annotations.csv", rows)
 
@@ -235,7 +257,7 @@ def generate_indian_plates_dataset(
     )
 
     summary = {
-        "total_images": len(records),
+        "total_images": len(all_records),
         "synthetic_count": num_samples,
         "real_count": real_cnt,
         "one_line_count": one_line_cnt,

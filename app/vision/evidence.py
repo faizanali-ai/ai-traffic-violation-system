@@ -195,13 +195,30 @@ def _encode_evidence_clip(
             frm = cv2.resize(frm, (cw, ch))
         writer.write(frm)
     writer.release()
-    if transcode_to_h264(raw_clip, final_clip):
+    tmp_final = final_clip.with_name(f"{final_clip.stem}.h264.tmp.mp4")
+    if transcode_to_h264(raw_clip, tmp_final):
         raw_clip.unlink(missing_ok=True)
+        tmp_final.replace(final_clip)
         return str(final_clip)
+    tmp_final.unlink(missing_ok=True)
     if raw_clip.is_file():
         raw_clip.replace(final_clip)
         return str(final_clip)
     return None
+
+
+def encode_evidence_clip_for_event(
+    event_id: str,
+    frames: list[np.ndarray],
+    fps: float,
+) -> str | None:
+    """Encode rolling frames into CLIPS_DIR/<event_id>.mp4 atomically."""
+    if len(frames) < 2:
+        return None
+    CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+    raw_clip = CLIPS_DIR / f"{event_id}_raw.mp4"
+    final_clip = CLIPS_DIR / f"{event_id}.mp4"
+    return _encode_evidence_clip(frames, raw_clip, final_clip, fps)
 
 
 def save_evidence_artifacts(
@@ -217,6 +234,7 @@ def save_evidence_artifacts(
     rolling_frames: Sequence[np.ndarray] = (),
     fps: float = 10.0,
     clip_executor: ThreadPoolExecutor | None = None,
+    defer_clip_submit: bool = False,
 ) -> dict[str, str | None]:
     """Save annotated JPG (with evidence banner), raw JPG, plate crop, and H.264 video clip."""
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
@@ -253,12 +271,15 @@ def save_evidence_artifacts(
     if len(rolling_frames) >= 2:
         raw_clip = CLIPS_DIR / f"{event_id}_raw.mp4"
         final_clip = CLIPS_DIR / f"{event_id}.mp4"
-        frames_copy = list(rolling_frames)
-        if clip_executor is not None:
-            clip_executor.submit(_encode_evidence_clip, frames_copy, raw_clip, final_clip, fps)
+        if defer_clip_submit:
             clip_path_str = str(final_clip)
         else:
-            clip_path_str = _encode_evidence_clip(frames_copy, raw_clip, final_clip, fps)
+            frames_copy = list(rolling_frames)
+            if clip_executor is not None:
+                clip_executor.submit(_encode_evidence_clip, frames_copy, raw_clip, final_clip, fps)
+                clip_path_str = str(final_clip)
+            else:
+                clip_path_str = _encode_evidence_clip(frames_copy, raw_clip, final_clip, fps)
 
     return {
         "image_path": str(image_path),

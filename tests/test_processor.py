@@ -685,6 +685,11 @@ def test_video_dual_violations_dedup_count_and_rolling_cap(tmp_path: Path, monke
     assert res1["total_violations"] == 2  # Triple Riding + No Helmet
 
     # Verify rolling_buffer capped clip frame rate (~12 FPS -> <= 5 frames out of 20 at 60 FPS)
+    # and async clip encoding populated video_sha256 accurately
+    import hashlib
+
+    from app.db.database import get_violation_detail
+
     with get_session(engine) as s:
         rows = list_violations(s)
         assert len(rows) == 2
@@ -694,6 +699,9 @@ def test_video_dual_violations_dedup_count_and_rolling_cap(tmp_path: Path, monke
         clip_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         cap.release()
         assert 2 <= clip_frames <= 6
+        detail = get_violation_detail(s, rows[0]["event_id"])
+        expected_vsha = hashlib.sha256(Path(clip_path).read_bytes()).hexdigest()
+        assert detail["evidence"]["video_sha256"] == expected_vsha
 
     # Re-run exact same video with lower confidence -> deduped -> total_violations must be 0
     res2 = process_video(

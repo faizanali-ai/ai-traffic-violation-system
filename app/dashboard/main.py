@@ -177,7 +177,9 @@ def _cached_evidence_zip(
     registration_number: str,
     timestamp: str,
     image_path: str,
+    video_sha256: str = "",
 ) -> bytes:
+    _ = (verification_status, registration_number, timestamp, image_path, video_sha256)
     with get_session(ENGINE) as s:
         return create_evidence_zip(s, event_id).getvalue()
 
