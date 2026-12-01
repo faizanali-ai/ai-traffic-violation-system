@@ -36,6 +36,15 @@ COCO_MODEL_PATH = Path(os.getenv("COCO_MODEL_PATH", str(MODELS_DIR / "yolo26s.pt
 TRACKER_CONFIG = Path(
     os.getenv("TRACKER_CONFIG", str(BASE_DIR / "app" / "vision" / "botsort_traffic.yaml"))
 )
+CUSTOM_VIOLATION_MODEL_PATH = Path(
+    os.getenv("CUSTOM_VIOLATION_MODEL_PATH", str(MODELS_DIR / "custom_violation_yolo26s.pt"))
+)
+CUSTOM_OCR_ONNX_PATH = Path(
+    os.getenv("CUSTOM_OCR_ONNX_PATH", str(MODELS_DIR / "custom_indian_plate_ocr.onnx"))
+)
+CUSTOM_OCR_CONFIG_PATH = Path(
+    os.getenv("CUSTOM_OCR_CONFIG_PATH", str(MODELS_DIR / "plate_config.yaml"))
+)
 CUSTOM_TRAFFIC_MODEL_PATH = Path(
     os.getenv("CUSTOM_TRAFFIC_MODEL_PATH", str(MODELS_DIR / "traffic_helmet_plate.pt"))
 )

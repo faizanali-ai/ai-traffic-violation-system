@@ -157,30 +157,39 @@ def match_persons_inside_box(
 def run_batched_roi_models(
     crops: list[np.ndarray], custom_model: Any, verify_model: Any
 ) -> list[tuple[list, list, list]]:
-    """Run custom helmet/plate detector + helmet verifier in one batched forward pass each."""
+    """Run custom helmet/no-helmet/plate detector (+ optional verifier) in one batched pass each."""
     if not crops:
         return []
     with INFERENCE_LOCK:
         custom_preds = custom_model(crops, conf=0.25, verbose=False)
-        verify_preds = verify_model(crops, conf=0.25, verbose=False)
+        verify_preds = (
+            verify_model(crops, conf=0.25, verbose=False)
+            if verify_model is not None
+            else [None] * len(crops)
+        )
     outputs = []
     for c_res, v_res in zip(custom_preds, verify_preds):
         helmets: list[tuple[list[float], float]] = []
         plates: list[list[float]] = []
+        v_list: list[tuple[str, float, list[float]]] = []
         if c_res.boxes is not None and len(c_res.boxes) > 0:
             for b, cid, cf in zip(
                 c_res.boxes.xyxy.cpu().numpy(),
                 c_res.boxes.cls.cpu().numpy().astype(int),
                 c_res.boxes.conf.cpu().numpy(),
             ):
-                cname = str(custom_model.names.get(cid, "")).lower()
-                if "helmet" in cname and "no" not in cname and "without" not in cname:
-                    helmets.append(([float(x) for x in b], float(cf)))
+                raw_name = str(custom_model.names.get(cid, ""))
+                cname = raw_name.lower()
+                box = [float(x) for x in b]
+                h_lbl = classify_helmet_label(raw_name)
+                if h_lbl == "helmet":
+                    helmets.append((box, float(cf)))
+                elif h_lbl == "no_helmet":
+                    v_list.append(("no_helmet", float(cf), box))
                 elif "plate" in cname:
-                    plates.append([float(x) for x in b])
+                    plates.append(box)
 
-        v_list: list[tuple[str, float, list[float]]] = []
-        if v_res.boxes is not None and len(v_res.boxes) > 0:
+        if v_res is not None and v_res.boxes is not None and len(v_res.boxes) > 0:
             for b, cid, cf in zip(
                 v_res.boxes.xyxy.cpu().numpy(),
                 v_res.boxes.cls.cpu().numpy().astype(int),

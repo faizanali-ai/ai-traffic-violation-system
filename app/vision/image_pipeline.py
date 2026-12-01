@@ -291,6 +291,7 @@ def process_single_image(
     extra_boxes: list[dict] = []
     full_plate_boxes: list[list[float]] = []
     full_helmet_boxes: list[tuple[list[float], float]] = []
+    full_no_helmet_boxes: list[tuple[list[float], float]] = []
     all_motorcyclists: list[tuple[list[float], float]] = []
     raw_motorcyclists: list[tuple[list[float], float]] = []
     matched_rider_boxes = [r["bbox"] for it in assoc_list for r in it["riders"]]
@@ -300,16 +301,21 @@ def process_single_image(
             full_custom.boxes.cls.cpu().numpy().astype(int),
             full_custom.boxes.conf.cpu().numpy(),
         ):
-            cname = str(custom_model.names.get(cid, "")).lower()
+            raw_cname = str(custom_model.names.get(cid, ""))
+            cname = raw_cname.lower()
             bbox = [float(x) for x in b]
-            if cname in ("helmet", "license_plate", "motorcyclist"):
+            h_lbl = classify_helmet_label(raw_cname)
+            if cname in ("helmet", "no_helmet", "license_plate", "motorcyclist"):
                 class_counts[cname] = class_counts.get(cname, 0) + 1
-            if cname in ("helmet", "license_plate"):
+            if h_lbl == "helmet":
+                extra_boxes.append({"bbox": bbox, "label": "helmet", "conf": float(cf), "kind": "helmet"})
+                full_helmet_boxes.append((bbox, float(cf)))
+            elif h_lbl == "no_helmet":
+                extra_boxes.append({"bbox": bbox, "label": "no_helmet", "conf": float(cf), "kind": "violation"})
+                full_no_helmet_boxes.append((bbox, float(cf)))
+            elif "plate" in cname:
                 extra_boxes.append({"bbox": bbox, "label": cname, "conf": float(cf), "kind": cname})
-                if cname == "license_plate":
-                    full_plate_boxes.append(bbox)
-                else:
-                    full_helmet_boxes.append((bbox, float(cf)))
+                full_plate_boxes.append(bbox)
             elif cname == "motorcyclist":
                 all_motorcyclists.append((bbox, float(cf)))
                 already_covered = any(
@@ -453,22 +459,27 @@ def process_single_image(
             for hb, hc in full_helmet_boxes
             if box_iou(hb, mbox) >= 0.05
         ]
-        with INFERENCE_LOCK:
-            v_res = verify_model(mcrop, conf=0.25, verbose=False)[0]
-        v_list = []
-        if v_res.boxes is not None and len(v_res.boxes) > 0:
-            for b, cid, cf in zip(
-                v_res.boxes.xyxy.cpu().numpy(),
-                v_res.boxes.cls.cpu().numpy().astype(int),
-                v_res.boxes.conf.cpu().numpy(),
-            ):
-                v_list.append(
-                    (
-                        classify_helmet_label(str(verify_model.names.get(cid, ""))),
-                        float(cf),
-                        [float(x) for x in b],
+        v_list: list[tuple[str, float, list[float]]] = [
+            ("no_helmet", nhc, [nhb[0] - mx1, nhb[1] - my1_pad, nhb[2] - mx1, nhb[3] - my1_pad])
+            for nhb, nhc in full_no_helmet_boxes
+            if box_iou(nhb, mbox) >= 0.05
+        ]
+        if verify_model is not None:
+            with INFERENCE_LOCK:
+                v_res = verify_model(mcrop, conf=0.25, verbose=False)[0]
+            if v_res.boxes is not None and len(v_res.boxes) > 0:
+                for b, cid, cf in zip(
+                    v_res.boxes.xyxy.cpu().numpy(),
+                    v_res.boxes.cls.cpu().numpy().astype(int),
+                    v_res.boxes.conf.cpu().numpy(),
+                ):
+                    v_list.append(
+                        (
+                            classify_helmet_label(str(verify_model.names.get(cid, ""))),
+                            float(cf),
+                            [float(x) for x in b],
+                        )
                     )
-                )
 
         riders = match_persons_inside_box(mbox, persons)
         if needs_triple_riding_recheck(len(riders)):

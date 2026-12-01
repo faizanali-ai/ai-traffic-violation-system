@@ -8,3 +8,5 @@ pandas>=2.2.0
 numpy>=1.26.0,<2.3.0
 python-dotenv>=1.0.1
 requests>=2.32.0
+pyyaml>=6.0.0
+onnxruntime>=1.19.0

@@ -212,12 +212,17 @@ def recognize_plate(
 
     if plate_text == "Not Recognized" and ocr_reader is not None:
         with INFERENCE_LOCK:
-            try:
-                ocr_hits = ocr_reader.readtext(processed, allowlist=_PLATE_ALLOWLIST)
-            except TypeError:
-                ocr_hits = ocr_reader.readtext(processed)
-        if ocr_hits:
+            if hasattr(ocr_reader, "read_plate"):
+                raw_text, raw_conf = ocr_reader.read_plate(plate_crop)
+                ocr_hits = None
+            else:
+                try:
+                    ocr_hits = ocr_reader.readtext(processed, allowlist=_PLATE_ALLOWLIST)
+                except TypeError:
+                    ocr_hits = ocr_reader.readtext(processed)
+        if ocr_hits is not None and ocr_hits:
             raw_text, raw_conf = _sort_and_aggregate_ocr_hits(ocr_hits)
+        if hasattr(ocr_reader, "read_plate") or ocr_hits:
             plate_text, ocr_conf = validate_plate_text(raw_text, raw_conf)
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
