@@ -19,6 +19,7 @@ import shutil
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import Any
 
 import cv2
 import yaml
@@ -28,7 +29,7 @@ from scripts._quality import DHashDeduplicator, compute_dhash64, laplacian_varia
 _LOGGER = logging.getLogger(__name__)
 CANONICAL_CLASSES = ["helmet", "no_helmet", "license_plate", "motorcyclist"]
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-_IGNORED_TXT = {"classes.txt", "readme.txt", "notes.txt", "license.txt"}
+_IGNORED_TXT_EXACT = frozenset({"classes.txt", "readme.txt", "notes.txt", "license.txt"})
 _HEAD_WORD_RE = re.compile(r"\bhead\b")
 _INDIAN_STATE_CODES = frozenset({
     "AN", "AP", "AR", "AS", "BR", "CG", "CH", "DD", "DL", "DN", "GA", "GJ", "HP",
@@ -37,28 +38,57 @@ _INDIAN_STATE_CODES = frozenset({
 })
 _FRAME_SUFFIX_RE = re.compile(r"(?:_frame_\d+|_f\d+|\.rf\.[A-Za-z0-9]+|_\d{4,})$", re.IGNORECASE)
 
-_HELMET_ALIASES = frozenset({"with helmet", "helmet", "wearing helmet", "hardhat"})
-_NO_HELMET_ALIASES = frozenset({"without helmet", "no helmet", "nohelmet"})
-_PLATE_ALIASES = frozenset(
-    {"number plate", "license plate", "licence", "plate", "lp", "numberplate"}
-)
-_MOTORCYCLIST_ALIASES = frozenset(
-    {"rider", "motorcyclist", "motorbike", "motorcycle", "bike", "two wheeler"}
-)
+CLASS_ALIASES: dict[str, int] = {
+    # 0: helmet
+    "with helmet": 0,
+    "helmet": 0,
+    "wearing helmet": 0,
+    "driver with helmet": 0,
+    "passenger with helmet": 0,
+    "hardhat": 0,
+    # 1: no_helmet
+    "without helmet": 1,
+    "no helmet": 1,
+    "nohelmet": 1,
+    "driver without helmet": 1,
+    "passenger without helmet": 1,
+    # 2: license_plate
+    "number plate": 2,
+    "license plate": 2,
+    "licence": 2,
+    "plate": 2,
+    "lp": 2,
+    "numberplate": 2,
+    # 3: motorcyclist
+    "rider": 3,
+    "motorcyclist": 3,
+    "motorbike": 3,
+    "motorcycle": 3,
+    "bike": 3,
+    "two wheeler": 3,
+}
+
+
+def _is_ignored_txt(path: Path) -> bool:
+    name = path.name.lower()
+    return name in _IGNORED_TXT_EXACT or name.startswith("readme")
 
 
 def map_label_to_canonical_id(raw_label: str) -> int | None:
     """Map heterogeneous dataset class names to canonical 4-class IDs."""
     norm = " ".join(raw_label.strip().lower().replace("-", " ").replace("_", " ").split())
+    norm = norm.replace("helemt", "helmet")
     if not norm:
         return None
-    if norm in _NO_HELMET_ALIASES or any(
-        t in norm for t in ("without helmet", "no helmet", "nohelmet")
-    ) or _HEAD_WORD_RE.search(norm):
+    if norm in CLASS_ALIASES:
+        return CLASS_ALIASES[norm]
+    if any(t in norm for t in ("without helmet", "no helmet", "nohelmet")) or _HEAD_WORD_RE.search(
+        norm
+    ):
         return 1  # no_helmet
-    if norm in _HELMET_ALIASES or ("helmet" in norm and "headlight" not in norm):
+    if "helmet" in norm and "headlight" not in norm:
         return 0  # helmet
-    if norm in _PLATE_ALIASES or "plate" in norm or "licence" in norm:
+    if "plate" in norm or "licence" in norm:
         return 2  # license_plate
     compact = re.sub(r"[^A-Z0-9]", "", raw_label.upper())
     if (
@@ -67,9 +97,7 @@ def map_label_to_canonical_id(raw_label: str) -> int | None:
         and any(c.isdigit() for c in compact)
     ):
         return 2  # license_plate (e.g. VOC datasets where <name> holds plate text)
-    if norm in _MOTORCYCLIST_ALIASES or any(
-        t in norm for t in ("motorcyclist", "rider", "motorbike", "motorcycle", "two wheeler")
-    ):
+    if any(t in norm for t in ("motorcyclist", "rider", "motorbike", "motorcycle", "two wheeler")):
         return 3  # motorcyclist
     return None
 
@@ -101,6 +129,7 @@ def _check_image_quality(
     deduper: DHashDeduplicator,
     *,
     strict_quality: bool = True,
+    min_image_edge: int = 128,
 ) -> tuple[bool, int, int]:
     img = cv2.imread(str(img_path))
     if img is None or img.size == 0:
@@ -112,7 +141,7 @@ def _check_image_quality(
         return False, w, h
 
     if strict_quality:
-        if min(h, w) < 256:
+        if min(h, w) < min_image_edge:
             stats["dropped_tiny_images"] += 1
             return False, w, h
         mean_luma = float(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).mean())
@@ -213,7 +242,7 @@ def _load_yolo_names(root: Path, fallback_root: Path | None = None) -> dict[int,
 
 
 def _discover_yolo_subroots(root: Path) -> list[tuple[Path, Path, dict[int, str]]]:
-    """Auto-detect nested YOLO data.yaml trees, images/labels pairs, or flat co-located dirs."""
+    """Auto-detect nested YOLO data.yaml trees, images/labels pairs (including split typos), or flat dirs."""
     discovered: list[tuple[Path, Path, dict[int, str]]] = []
     seen_img_dirs: set[Path] = set()
 
@@ -228,17 +257,17 @@ def _discover_yolo_subroots(root: Path) -> list[tuple[Path, Path, dict[int, str]
         candidates: list[tuple[Path, Path]] = []
         if (subroot / "images").is_dir() and (subroot / "labels").is_dir():
             candidates.append((subroot / "images", subroot / "labels"))
-        for split in ("train", "valid", "val", "test"):
-            if (subroot / split / "images").is_dir() and (subroot / split / "labels").is_dir():
-                candidates.append((subroot / split / "images", subroot / split / "labels"))
+        for child in sorted(subroot.iterdir()):
+            if child.is_dir() and (child / "images").is_dir() and (child / "labels").is_dir():
+                candidates.append((child / "images", child / "labels"))
         for img_d, lbl_d in candidates:
             resolved = img_d.resolve()
             if resolved not in seen_img_dirs:
                 seen_img_dirs.add(resolved)
-                discovered.append((img_d, lbl_d, names))
+                effective_names = _load_yolo_names(lbl_d, fallback_root=root) if (lbl_d / "classes.txt").is_file() else names
+                discovered.append((img_d, lbl_d, effective_names))
 
-    # Also support flat folders where .jpg and .txt live together
-    for d in sorted({root, *[p.parent for p in root.rglob("*.txt") if p.name.lower() not in _IGNORED_TXT]}):
+    for d in sorted({root, *[p.parent for p in root.rglob("*.txt") if not _is_ignored_txt(p)]}):
         if not d.is_dir():
             continue
         resolved = d.resolve()
@@ -246,7 +275,7 @@ def _discover_yolo_subroots(root: Path) -> list[tuple[Path, Path, dict[int, str]
             continue
         has_imgs = any(p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES for p in d.iterdir())
         has_txts = any(
-            p.is_file() and p.suffix.lower() == ".txt" and p.name.lower() not in _IGNORED_TXT
+            p.is_file() and p.suffix.lower() == ".txt" and not _is_ignored_txt(p)
             for p in d.iterdir()
         )
         if has_imgs and has_txts:
@@ -256,6 +285,26 @@ def _discover_yolo_subroots(root: Path) -> list[tuple[Path, Path, dict[int, str]
     return discovered
 
 
+def _parse_class_overrides(raw_specs: list[str] | None) -> dict[str, dict[int, int]]:
+    """Parse specs like 'indian_helmet_yolo=0:license_plate,1:no_helmet,...'."""
+    overrides: dict[str, dict[int, int]] = {}
+    for spec in raw_specs or []:
+        if "=" not in spec:
+            continue
+        dir_key, mapping_str = spec.split("=", 1)
+        cls_map: dict[int, int] = {}
+        for pair in mapping_str.split(","):
+            if ":" not in pair:
+                continue
+            raw_id_str, target_name = pair.split(":", 1)
+            target_id = map_label_to_canonical_id(target_name)
+            if target_id is not None:
+                cls_map[int(raw_id_str.strip())] = target_id
+        if cls_map:
+            overrides[dir_key.strip()] = cls_map
+    return overrides
+
+
 def _collect_yolo_source(
     root: Path,
     source_idx: int,
@@ -263,18 +312,33 @@ def _collect_yolo_source(
     deduper: DHashDeduplicator,
     *,
     strict_quality: bool = True,
-) -> list[dict]:
+    min_image_edge: int = 128,
+    class_override: dict[int, int] | None = None,
+    plate_only: bool = False,
+) -> tuple[list[dict], int]:
     samples: list[dict] = []
+    dropped_here = 0
     for img_dir, lbl_dir, names_map in _discover_yolo_subroots(root):
-        class_id_map = {cid: map_label_to_canonical_id(cname) for cid, cname in names_map.items()}
+        class_id_map = (
+            class_override
+            if class_override is not None
+            else {cid: map_label_to_canonical_id(cname) for cid, cname in names_map.items()}
+        )
         for img_path in sorted(img_dir.iterdir()):
             if not img_path.is_file() or img_path.suffix.lower() not in _IMAGE_SUFFIXES:
                 continue
             lbl_path = lbl_dir / f"{img_path.stem}.txt"
             if not lbl_path.is_file():
                 continue
-            ok, iw, ih = _check_image_quality(img_path, stats, deduper, strict_quality=strict_quality)
+            ok, iw, ih = _check_image_quality(
+                img_path,
+                stats,
+                deduper,
+                strict_quality=strict_quality,
+                min_image_edge=min_image_edge,
+            )
             if not ok:
+                dropped_here += 1
                 continue
 
             boxes: list[tuple[int, float, float, float, float]] = []
@@ -303,6 +367,7 @@ def _collect_yolo_source(
             boxes = _dedup_image_boxes(boxes, stats)
             if not boxes:
                 stats["dropped_empty_positives"] += 1
+                dropped_here += 1
                 continue
             samples.append(
                 {
@@ -310,9 +375,11 @@ def _collect_yolo_source(
                     "boxes": boxes,
                     "group": _extract_group_key(f"yolo{source_idx}", img_path),
                     "is_negative": False,
+                    "plate_only": plate_only,
+                    "source_name": root.name,
                 }
             )
-    return samples
+    return samples, dropped_here
 
 
 def _find_voc_image(xml_path: Path, filename_text: str | None) -> Path | None:
@@ -345,15 +412,18 @@ def _collect_voc_source(
     deduper: DHashDeduplicator,
     *,
     strict_quality: bool = True,
-) -> list[dict]:
+    min_image_edge: int = 128,
+    plate_only: bool = False,
+) -> tuple[list[dict], int]:
     samples: list[dict] = []
     seen_images: set[Path] = set()
+    dropped_here = 0
     for xml_path in sorted(root.rglob("*.xml")):
         try:
-            tree = ET.parse(xml_path)
-            xml_root = tree.getroot()
+            xml_root = ET.parse(xml_path).getroot()
         except ET.ParseError:
             stats["dropped_corrupt_images"] += 1
+            dropped_here += 1
             continue
 
         img_path = _find_voc_image(xml_path, xml_root.findtext("filename"))
@@ -361,8 +431,15 @@ def _collect_voc_source(
             continue
         seen_images.add(img_path.resolve())
 
-        ok, iw, ih = _check_image_quality(img_path, stats, deduper, strict_quality=strict_quality)
+        ok, iw, ih = _check_image_quality(
+            img_path,
+            stats,
+            deduper,
+            strict_quality=strict_quality,
+            min_image_edge=min_image_edge,
+        )
         if not ok:
+            dropped_here += 1
             continue
 
         boxes: list[tuple[int, float, float, float, float]] = []
@@ -397,6 +474,7 @@ def _collect_voc_source(
         boxes = _dedup_image_boxes(boxes, stats)
         if not boxes:
             stats["dropped_empty_positives"] += 1
+            dropped_here += 1
             continue
         samples.append(
             {
@@ -404,9 +482,37 @@ def _collect_voc_source(
                 "boxes": boxes,
                 "group": _extract_group_key(f"voc{source_idx}", img_path),
                 "is_negative": False,
+                "plate_only": plate_only,
+                "source_name": root.name,
             }
         )
-    return samples
+    return samples, dropped_here
+
+
+def _load_motorcycle_detector(model_path: Path | None = None) -> Any:
+    from ultralytics import YOLO
+
+    from app.config import COCO_MODEL_PATH
+
+    target = model_path or COCO_MODEL_PATH
+    return YOLO(str(target))
+
+
+def _image_has_motorcycle(detector: Any, img_path: Path) -> bool:
+    img = cv2.imread(str(img_path))
+    if img is None:
+        return False
+    try:
+        preds = detector(img, classes=[3], conf=0.35, verbose=False)
+    except TypeError:
+        preds = detector(img)
+    if not preds:
+        return False
+    boxes = getattr(preds[0], "boxes", None)
+    if boxes is None or len(boxes) == 0:
+        return False
+    cls_vals = boxes.cls.cpu().numpy().astype(int).tolist() if hasattr(boxes.cls, "cpu") else list(boxes.cls)
+    return any(int(c) == 3 for c in cls_vals)
 
 
 def sample_video_frames(
@@ -496,6 +602,7 @@ def _emit_train_rider_rois(
     boxes: list[tuple[int, float, float, float, float]],
     img_out: Path,
     lbl_out: Path,
+    min_image_edge: int = 128,
 ) -> tuple[int, dict[int, int]]:
     """Emit padded zoomed motorcyclist crops with remapped child boxes for train split only."""
     moto_boxes = [b for b in boxes if b[0] == 3]
@@ -526,7 +633,6 @@ def _emit_train_rider_rois(
             continue
 
         remapped: list[tuple[int, float, float, float, float]] = []
-        # Include the motorcyclist box itself in crop coordinates
         for cid, xc, yc, bw, bh in [moto_boxes[m_idx], *child_boxes]:
             bx1 = (xc - bw / 2.0) * iw
             by1 = (yc - bh / 2.0) * ih
@@ -551,11 +657,11 @@ def _emit_train_rider_rois(
             continue
 
         crop = img[ry1:ry2, rx1:rx2]
-        if min(crop.shape[:2]) < 256:
-            scale = 256.0 / float(min(crop.shape[:2]))
+        if min(crop.shape[:2]) < min_image_edge:
+            scale = float(min_image_edge) / float(min(crop.shape[:2]))
             crop = cv2.resize(
                 crop,
-                (max(256, round(rw * scale)), max(256, round(rh * scale))),
+                (max(min_image_edge, round(rw * scale)), max(min_image_edge, round(rh * scale))),
                 interpolation=cv2.INTER_CUBIC,
             )
 
@@ -574,16 +680,24 @@ def prepare_custom_datasets(
     *,
     yolo_dirs: list[Path] | None = None,
     voc_dirs: list[Path] | None = None,
+    plate_only_dirs: list[Path] | None = None,
+    plate_only_yolo_dirs: list[Path] | None = None,
+    plate_only_voc_dirs: list[Path] | None = None,
     negatives_dir: Path | None = None,
     videos_dir: Path | None = None,
     negative_videos_dir: Path | None = None,
     output_dir: Path,
     negative_ratio: float = 0.10,
+    min_image_edge: int = 128,
+    max_plate_only_images: int = 600,
+    exclude_motorcycles_in_plate_only: bool = True,
+    motorcycle_detector: Any = None,
+    yolo_class_overrides: list[str] | None = None,
     strict_quality: bool = True,
     emit_rider_rois: bool = False,
     seed: int = 42,
 ) -> dict:
-    """Merge, quality-filter, deduplicate, group-split (80/10/10), and emit YOLO data.yaml."""
+    """Merge, quality-filter, deduplicate, balance plate-only sources, group-split, and emit data.yaml."""
     stats = {
         "dropped_corrupt_images": 0,
         "dropped_tiny_images": 0,
@@ -596,21 +710,113 @@ def prepare_custom_datasets(
         "dropped_duplicate_boxes": 0,
         "dropped_unmapped_classes": 0,
         "dropped_empty_positives": 0,
+        "dropped_plate_only_with_motorcycle": 0,
+        "dropped_plate_only_capped": 0,
+        "plate_only_kept": 0,
         "negatives_included": 0,
         "train_rider_rois_emitted": 0,
         "to_label_video_frames": 0,
     }
     deduper = DHashDeduplicator(max_hamming=4)
+    overrides = _parse_class_overrides(yolo_class_overrides)
+    per_source_counts: dict[str, dict[str, int]] = defaultdict(lambda: {"kept": 0, "dropped": 0})
 
     positives: list[dict] = []
     for idx, ydir in enumerate(yolo_dirs or []):
-        positives.extend(
-            _collect_yolo_source(Path(ydir), idx, stats, deduper, strict_quality=strict_quality)
+        yp = Path(ydir)
+        cls_ov = overrides.get(yp.name) or overrides.get(str(yp))
+        items, dropped = _collect_yolo_source(
+            yp,
+            idx,
+            stats,
+            deduper,
+            strict_quality=strict_quality,
+            min_image_edge=min_image_edge,
+            class_override=cls_ov,
+            plate_only=False,
         )
+        positives.extend(items)
+        per_source_counts[yp.name]["kept"] += len(items)
+        per_source_counts[yp.name]["dropped"] += dropped
+
     for idx, vdir in enumerate(voc_dirs or []):
-        positives.extend(
-            _collect_voc_source(Path(vdir), idx, stats, deduper, strict_quality=strict_quality)
+        vp = Path(vdir)
+        items, dropped = _collect_voc_source(
+            vp,
+            idx,
+            stats,
+            deduper,
+            strict_quality=strict_quality,
+            min_image_edge=min_image_edge,
+            plate_only=False,
         )
+        positives.extend(items)
+        per_source_counts[vp.name]["kept"] += len(items)
+        per_source_counts[vp.name]["dropped"] += dropped
+
+    # Collect plate-only datasets separately so we can filter motorcycles and balance class counts
+    p_yolo = list(plate_only_yolo_dirs or [])
+    p_voc = list(plate_only_voc_dirs or [])
+    for pdir in plate_only_dirs or []:
+        pp = Path(pdir)
+        if any(pp.rglob("*.xml")):
+            p_voc.append(pp)
+        else:
+            p_yolo.append(pp)
+
+    plate_candidates: list[dict] = []
+    for idx, ydir in enumerate(p_yolo):
+        yp = Path(ydir)
+        cls_ov = overrides.get(yp.name) or overrides.get(str(yp))
+        items, dropped = _collect_yolo_source(
+            yp,
+            1000 + idx,
+            stats,
+            deduper,
+            strict_quality=strict_quality,
+            min_image_edge=min_image_edge,
+            class_override=cls_ov,
+            plate_only=True,
+        )
+        plate_candidates.extend(items)
+        per_source_counts[yp.name]["dropped"] += dropped
+
+    for idx, vdir in enumerate(p_voc):
+        vp = Path(vdir)
+        items, dropped = _collect_voc_source(
+            vp,
+            1000 + idx,
+            stats,
+            deduper,
+            strict_quality=strict_quality,
+            min_image_edge=min_image_edge,
+            plate_only=True,
+        )
+        plate_candidates.extend(items)
+        per_source_counts[vp.name]["dropped"] += dropped
+
+    if plate_candidates:
+        rng_plate = random.Random(seed)
+        rng_plate.shuffle(plate_candidates)
+        detector = None
+        if exclude_motorcycles_in_plate_only:
+            detector = motorcycle_detector or _load_motorcycle_detector()
+
+        clean_plate_samples: list[dict] = []
+        for item in plate_candidates:
+            if max_plate_only_images >= 0 and len(clean_plate_samples) >= max_plate_only_images:
+                stats["dropped_plate_only_capped"] += 1
+                per_source_counts[item["source_name"]]["dropped"] += 1
+                continue
+            if detector is not None and _image_has_motorcycle(detector, item["image_path"]):
+                stats["dropped_plate_only_with_motorcycle"] += 1
+                per_source_counts[item["source_name"]]["dropped"] += 1
+                continue
+            clean_plate_samples.append(item)
+            per_source_counts[item["source_name"]]["kept"] += 1
+
+        stats["plate_only_kept"] = len(clean_plate_samples)
+        positives.extend(clean_plate_samples)
 
     out = Path(output_dir)
     if out.exists():
@@ -637,7 +843,9 @@ def prepare_custom_datasets(
         for p in neg_candidates:
             if len(negatives) >= max_negs:
                 break
-            ok, _, _ = _check_image_quality(p, stats, deduper, strict_quality=strict_quality)
+            ok, _, _ = _check_image_quality(
+                p, stats, deduper, strict_quality=strict_quality, min_image_edge=min_image_edge
+            )
             if not ok:
                 continue
             negatives.append(
@@ -687,7 +895,12 @@ def prepare_custom_datasets(
 
             if emit_rider_rois and split_name == "train" and item["boxes"]:
                 roi_cnt, roi_cls = _emit_train_rider_rois(
-                    src_img, dest_stem, item["boxes"], img_out, lbl_out
+                    src_img,
+                    dest_stem,
+                    item["boxes"],
+                    img_out,
+                    lbl_out,
+                    min_image_edge=min_image_edge,
                 )
                 stats["train_rider_rois_emitted"] += roi_cnt
                 for r_cid, r_n in roi_cls.items():
@@ -704,12 +917,10 @@ def prepare_custom_datasets(
             "class_counts": per_split_classes[split_name],
         }
 
-    # Clean up temporary negative video frames directory after copying into splits
     tmp_neg_dir = out / "_neg_vid_frames_tmp"
     if tmp_neg_dir.exists():
         shutil.rmtree(tmp_neg_dir)
 
-    # Unlabeled traffic videos go strictly to to_label/ (NEVER into train/valid/test)
     if videos_dir:
         sampled = sample_video_frames(Path(videos_dir), out / "to_label")
         stats["to_label_video_frames"] = len(sampled)
@@ -724,7 +935,7 @@ def prepare_custom_datasets(
     }
     (out / "data.yaml").write_text(yaml.safe_dump(data_yaml, sort_keys=False), encoding="utf-8")
 
-    # Post-build sanity warnings
+    # Post-build sanity warnings & class balance ratio
     warnings: list[str] = []
     missing_classes: dict[str, list[str]] = {}
     for split_check in ("train", "test"):
@@ -739,11 +950,22 @@ def prepare_custom_datasets(
         warnings.append(msg)
         _LOGGER.warning(msg)
 
+    train_vals = [per_split_classes["train"][c] for c in CANONICAL_CLASSES]
+    max_cls = max(train_vals) if train_vals else 0
+    min_cls = min(train_vals) if train_vals else 0
+    class_balance_ratio = round(max_cls / float(max(1, min_cls)), 2) if max_cls > 0 else 0.0
+    if min_cls > 0 and class_balance_ratio > 4.0:
+        msg = f"Train class imbalance ratio {class_balance_ratio:.2f}:1 exceeds 4:1 target."
+        warnings.append(msg)
+        _LOGGER.warning(msg)
+
     report = {
         "canonical_classes": CANONICAL_CLASSES,
         "total_images": sum(s["images"] for s in split_summary.values()),
         "splits": split_summary,
         "class_balance": {c: int(class_counts.get(c, 0)) for c in CANONICAL_CLASSES},
+        "class_balance_ratio": class_balance_ratio,
+        "per_source_counts": dict(per_source_counts),
         "missing_classes": missing_classes,
         "warnings": warnings,
         **stats,
@@ -774,6 +996,20 @@ def main() -> None:
         help="One or more input Pascal VOC dataset roots",
     )
     parser.add_argument(
+        "--plate-only-dir",
+        action="extend",
+        nargs="+",
+        default=[],
+        type=Path,
+        help="One or more plate-only YOLO/VOC dirs (filtered for motorcycles & capped for balance)",
+    )
+    parser.add_argument(
+        "--yolo-class-map",
+        action="append",
+        default=[],
+        help="Explicit class override e.g. indian_helmet_yolo=0:license_plate,1:no_helmet,2:helmet,3:helmet,4:motorcyclist",
+    )
+    parser.add_argument(
         "--negatives-dir",
         type=Path,
         default=None,
@@ -793,6 +1029,14 @@ def main() -> None:
     )
     parser.add_argument("--output-dir", type=Path, default=Path("data/custom_dataset"), help="Output dataset dir")
     parser.add_argument("--negative-ratio", type=float, default=0.10, help="Target fraction of hard negatives")
+    parser.add_argument("--min-image-edge", type=int, default=128, help="Minimum allowed image edge px (default: 128)")
+    parser.add_argument("--max-plate-only-images", type=int, default=600, help="Cap kept plate-only images (default: 600)")
+    parser.add_argument(
+        "--exclude-motorcycles-in-plate-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run yolo26s.pt on plate-only datasets and skip images containing motorcycles (default: True)",
+    )
     parser.add_argument(
         "--no-quality-gate",
         action="store_true",
@@ -809,11 +1053,16 @@ def main() -> None:
     report = prepare_custom_datasets(
         yolo_dirs=args.yolo_dir,
         voc_dirs=args.voc_dir,
+        plate_only_dirs=args.plate_only_dir,
+        yolo_class_overrides=args.yolo_class_map,
         negatives_dir=args.negatives_dir,
         videos_dir=args.videos_dir,
         negative_videos_dir=args.negative_videos_dir,
         output_dir=args.output_dir,
         negative_ratio=args.negative_ratio,
+        min_image_edge=args.min_image_edge,
+        max_plate_only_images=args.max_plate_only_images,
+        exclude_motorcycles_in_plate_only=args.exclude_motorcycles_in_plate_only,
         strict_quality=not args.no_quality_gate,
         emit_rider_rois=args.emit_rider_rois,
         seed=args.seed,

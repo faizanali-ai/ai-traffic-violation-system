@@ -23,6 +23,10 @@ def _make_dummy_jpg(path: Path, w: int = 320, h: int = 320, seed: int = 0) -> No
 def test_fetch_quality_datasets_with_mocked_kagglehub(tmp_path: Path, monkeypatch):
     from scripts.fetch_quality_datasets import CURATED_SOURCES, fetch_quality_datasets
 
+    assert CURATED_SOURCES["helmet_voc"]["slug"] == "andrewmvd/helmet-detection"
+    assert CURATED_SOURCES["smart_helmet_yolo"]["slug"] == "anushkagovindkadam/smart-helmet-detection-using-dl"
+    assert CURATED_SOURCES["indian_helmet_yolo"]["slug"] == "aryanvaid13/indian-helmet-detection-dataset"
+
     dl_root = tmp_path / "kh_cache"
 
     def _fake_download(slug: str) -> str:
@@ -443,3 +447,84 @@ def test_custom_onnx_ocr_backend_and_single_4class_detector_interface(
     vid_res = process_video(video_path=vid_path, camera_id="CAM_C4V", engine=engine)
     assert vid_res["total_violations"] == 1
     assert vid_res["plates_recognized"] == 1
+
+
+def test_aliases_min_edge_and_plate_only_motorcycle_exclusion(tmp_path: Path):
+    from scripts.prepare_custom_datasets import map_label_to_canonical_id, prepare_custom_datasets
+
+    # 1. Verify driver/passenger helmet & bike aliases, and ignore ambiguous driver/passenger
+    assert map_label_to_canonical_id("Driver with Helmet") == 0
+    assert map_label_to_canonical_id("passenger_with_helmet") == 0
+    assert map_label_to_canonical_id("Driver without Helmet") == 1
+    assert map_label_to_canonical_id("passenger-without-helmet") == 1
+    assert map_label_to_canonical_id("headlight") is None
+    assert map_label_to_canonical_id("Bike") == 3
+    assert map_label_to_canonical_id("motorbike") == 3
+    assert map_label_to_canonical_id("Driver") is None
+    assert map_label_to_canonical_id("Passenger") is None
+
+    # 2. min_image_edge=128 keeps 150x150 images while rejecting 90x90 thumbnails
+    yolo_src = tmp_path / "helmet_src"
+    (yolo_src / "images").mkdir(parents=True)
+    (yolo_src / "labels").mkdir(parents=True)
+    (yolo_src / "data.yaml").write_text(
+        yaml.safe_dump({"names": {0: "Driver with Helmet", 1: "Driver without Helmet", 2: "Bike", 3: "Driver"}}),
+        encoding="utf-8",
+    )
+    for idx in range(4):
+        stem = f"h_{idx}"
+        _make_dummy_jpg(yolo_src / "images" / f"{stem}.jpg", w=150, h=150, seed=10 + idx)
+        (yolo_src / "labels" / f"{stem}.txt").write_text(
+            "0 0.5 0.25 0.25 0.25\n1 0.5 0.45 0.25 0.25\n2 0.5 0.6 0.6 0.7\n3 0.5 0.5 0.3 0.4\n",
+            encoding="utf-8",
+        )
+    _make_dummy_jpg(yolo_src / "images" / "thumb.jpg", w=90, h=90, seed=99)
+    (yolo_src / "labels" / "thumb.txt").write_text("0 0.5 0.5 0.4 0.4\n", encoding="utf-8")
+
+    # 3. Plate-only source: 5 images, 2 contain motorcycles (flagged by stubbed detector), cap=2
+    plate_src = tmp_path / "plate_only_src"
+    (plate_src / "images").mkdir(parents=True)
+    (plate_src / "labels").mkdir(parents=True)
+    for idx in range(5):
+        stem = f"car_or_bike_{idx}"
+        _make_dummy_jpg(plate_src / "images" / f"{stem}.jpg", w=320, h=240, seed=200 + idx)
+        (plate_src / "labels" / f"{stem}.txt").write_text("0 0.5 0.7 0.3 0.15\n", encoding="utf-8")
+
+    class _StubBoxes:
+        def __init__(self, has_moto: bool):
+            self.cls = torch.tensor([3.0 if has_moto else 2.0])
+
+        def __len__(self):
+            return 1
+
+    class _StubMotoModel:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, img, **_kw):
+            # Images with index 0 and 1 (detected via call order or pixel intensity? let's inspect path-free)
+            self.calls += 1
+            # Mark first 2 plate-only images as containing a motorcycle
+            has_moto = self.calls <= 2
+            return [type("R", (), {"boxes": _StubBoxes(has_moto)})()]
+
+    out_dir = tmp_path / "out_balanced"
+    report = prepare_custom_datasets(
+        yolo_dirs=[yolo_src],
+        plate_only_yolo_dirs=[plate_src],
+        output_dir=out_dir,
+        min_image_edge=128,
+        max_plate_only_images=2,
+        exclude_motorcycles_in_plate_only=True,
+        motorcycle_detector=_StubMotoModel(),
+        seed=42,
+    )
+
+    assert report["dropped_tiny_images"] == 1  # only thumb.jpg (90x90); 150x150 kept!
+    assert report["dropped_plate_only_with_motorcycle"] == 2
+    assert report["plate_only_kept"] == 2  # 5 - 2 moto = 3 clean, capped at max_plate_only_images=2
+    assert report["dropped_plate_only_capped"] == 1
+    assert "per_source_counts" in report
+    assert "class_balance_ratio" in report
+    # Driver class (id 3 in source) must have been dropped as unmapped, not forced to no_helmet/moto
+    assert report["dropped_unmapped_classes"] == 4

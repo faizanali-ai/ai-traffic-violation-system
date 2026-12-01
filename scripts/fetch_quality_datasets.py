@@ -30,6 +30,18 @@ CURATED_SOURCES: dict[str, dict[str, str]] = {
         "slug": "andrewmvd/car-plate-detection",
         "description": "Pascal VOC car plate detection bboxes",
     },
+    "helmet_voc": {
+        "slug": "andrewmvd/helmet-detection",
+        "description": "764 VOC images: With helmet / Without helmet",
+    },
+    "smart_helmet_yolo": {
+        "slug": "anushkagovindkadam/smart-helmet-detection-using-dl",
+        "description": "YOLO: Driver/Passenger with/without Helmet, Bike",
+    },
+    "indian_helmet_yolo": {
+        "slug": "aryanvaid13/indian-helmet-detection-dataset",
+        "description": "Indian helmet detection dataset",
+    },
 }
 
 
