@@ -1,4 +1,4 @@
-"""Prepare, validate, and merge raw YOLO/VOC traffic datasets into a 4-class YOLO dataset.
+"""Prepare, validate, quality-filter, and merge YOLO/VOC datasets into a 4-class YOLO dataset.
 
 Canonical classes:
     0: helmet
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import random
 import re
@@ -22,10 +23,24 @@ from pathlib import Path
 import cv2
 import yaml
 
+from scripts._quality import DHashDeduplicator, compute_dhash64, laplacian_variance
+
+_LOGGER = logging.getLogger(__name__)
 CANONICAL_CLASSES = ["helmet", "no_helmet", "license_plate", "motorcyclist"]
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+_IGNORED_TXT = {"classes.txt", "readme.txt", "notes.txt", "license.txt"}
 _HEAD_WORD_RE = re.compile(r"\bhead\b")
+_INDIAN_PLATE_TEXT_RE = re.compile(r"^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{3,4}$")
 _FRAME_SUFFIX_RE = re.compile(r"(?:_frame_\d+|_f\d+|\.rf\.[A-Za-z0-9]+|_\d{4,})$", re.IGNORECASE)
+
+_HELMET_ALIASES = frozenset({"with helmet", "helmet", "wearing helmet", "hardhat"})
+_NO_HELMET_ALIASES = frozenset({"without helmet", "no helmet", "nohelmet"})
+_PLATE_ALIASES = frozenset(
+    {"number plate", "license plate", "licence", "plate", "lp", "numberplate"}
+)
+_MOTORCYCLIST_ALIASES = frozenset(
+    {"rider", "motorcyclist", "motorbike", "motorcycle", "bike", "two wheeler"}
+)
 
 
 def map_label_to_canonical_id(raw_label: str) -> int | None:
@@ -33,13 +48,20 @@ def map_label_to_canonical_id(raw_label: str) -> int | None:
     norm = " ".join(raw_label.strip().lower().replace("-", " ").replace("_", " ").split())
     if not norm:
         return None
-    if any(t in norm for t in ("without", "no helmet", "nohelmet")) or _HEAD_WORD_RE.search(norm):
+    if norm in _NO_HELMET_ALIASES or any(
+        t in norm for t in ("without helmet", "no helmet", "nohelmet")
+    ) or _HEAD_WORD_RE.search(norm):
         return 1  # no_helmet
-    if "helmet" in norm or "hardhat" in norm:
+    if norm in _HELMET_ALIASES or ("helmet" in norm and "headlight" not in norm):
         return 0  # helmet
-    if "plate" in norm or norm == "lp":
+    if norm in _PLATE_ALIASES or "plate" in norm or "licence" in norm:
         return 2  # license_plate
-    if any(t in norm for t in ("motorcyclist", "rider", "scooterist", "biker")):
+    compact = re.sub(r"[^A-Z0-9]", "", raw_label.upper())
+    if _INDIAN_PLATE_TEXT_RE.match(compact):
+        return 2  # license_plate (e.g. VOC datasets where <name> holds plate text)
+    if norm in _MOTORCYCLIST_ALIASES or any(
+        t in norm for t in ("motorcyclist", "rider", "motorbike", "motorcycle", "two wheeler")
+    ):
         return 3  # motorcyclist
     return None
 
@@ -47,30 +69,74 @@ def map_label_to_canonical_id(raw_label: str) -> int | None:
 def _extract_group_key(source_tag: str, image_path: Path) -> str:
     """Derive a leak-free group key so frames from the same clip/photo stay in one split."""
     stem = image_path.stem
-    cleaned = _FRAME_SUFFIX_RE.sub("", stem)
-    # Strip trailing Roboflow/dataset suffixes like _jpg.rf...
-    if ".rf." in stem:
-        cleaned = stem.split(".rf.", 1)[0]
+    cleaned = stem.split(".rf.", 1)[0] if ".rf." in stem else stem
     cleaned = _FRAME_SUFFIX_RE.sub("", cleaned)
     return f"{source_tag}:{cleaned or stem}"
 
 
-def _is_valid_image(img_path: Path) -> tuple[bool, int, int]:
+def _box_iou_yolo(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax1, ay1 = a[0] - a[2] / 2.0, a[1] - a[3] / 2.0
+    ax2, ay2 = a[0] + a[2] / 2.0, a[1] + a[3] / 2.0
+    bx1, by1 = b[0] - b[2] / 2.0, b[1] - b[3] / 2.0
+    bx2, by2 = b[0] + b[2] / 2.0, b[1] + b[3] / 2.0
+    inter = max(0.0, min(ax2, bx2) - max(ax1, bx1)) * max(0.0, min(ay2, by2) - max(ay1, by1))
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1e-9, (ax2 - ax1) * (ay2 - ay1))
+    area_b = max(1e-9, (bx2 - bx1) * (by2 - by1))
+    return inter / (area_a + area_b - inter)
+
+
+def _check_image_quality(
+    img_path: Path,
+    stats: dict[str, int],
+    deduper: DHashDeduplicator,
+    *,
+    strict_quality: bool = True,
+) -> tuple[bool, int, int]:
     img = cv2.imread(str(img_path))
     if img is None or img.size == 0:
+        stats["dropped_corrupt_images"] += 1
         return False, 0, 0
     h, w = img.shape[:2]
-    return (h >= 8 and w >= 8), w, h
+    if h < 8 or w < 8:
+        stats["dropped_corrupt_images"] += 1
+        return False, w, h
+
+    if strict_quality:
+        if min(h, w) < 256:
+            stats["dropped_tiny_images"] += 1
+            return False, w, h
+        mean_luma = float(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).mean())
+        if mean_luma < 12.0 or mean_luma > 248.0:
+            stats["dropped_exposure_images"] += 1
+            return False, w, h
+        if laplacian_variance(img) < 25.0:
+            stats["dropped_blurry_images"] += 1
+            return False, w, h
+        if deduper.seen_or_add(compute_dhash64(img)):
+            stats["dropped_dhash_duplicates"] += 1
+            return False, w, h
+
+    return True, w, h
 
 
 def _validate_yolo_box(
-    xc: float, yc: float, w: float, h: float
+    xc: float,
+    yc: float,
+    w: float,
+    h: float,
+    img_w: int,
+    img_h: int,
+    stats: dict[str, int],
+    *,
+    strict_quality: bool = True,
 ) -> tuple[float, float, float, float] | None:
     if not all(math.isfinite(v) for v in (xc, yc, w, h)):
+        stats["dropped_bad_boxes"] += 1
         return None
-    if w <= 0.002 or h <= 0.002 or w > 1.0 or h > 1.0:
-        return None
-    if xc < 0.0 or xc > 1.0 or yc < 0.0 or yc > 1.0:
+    if w <= 0.0 or h <= 0.0 or w > 1.0 or h > 1.0 or xc < 0.0 or xc > 1.0 or yc < 0.0 or yc > 1.0:
+        stats["dropped_bad_boxes"] += 1
         return None
     x1 = max(0.0, xc - w / 2.0)
     y1 = max(0.0, yc - h / 2.0)
@@ -78,14 +144,42 @@ def _validate_yolo_box(
     y2 = min(1.0, yc + h / 2.0)
     bw = x2 - x1
     bh = y2 - y1
-    if bw <= 0.002 or bh <= 0.002:
+    if bw <= 0.0 or bh <= 0.0:
+        stats["dropped_bad_boxes"] += 1
         return None
+
+    if strict_quality:
+        px_w = bw * float(img_w)
+        px_h = bh * float(img_h)
+        if px_w < 10.0 or px_h < 10.0 or (bw * bh) < 0.0002:
+            stats["dropped_tiny_boxes"] += 1
+            return None
+        aspect = max(px_w / max(1e-6, px_h), px_h / max(1e-6, px_w))
+        if aspect > 12.0:
+            stats["dropped_extreme_aspect_boxes"] += 1
+            return None
+
     return (
         round((x1 + x2) / 2.0, 6),
         round((y1 + y2) / 2.0, 6),
         round(bw, 6),
         round(bh, 6),
     )
+
+
+def _dedup_image_boxes(
+    boxes: list[tuple[int, float, float, float, float]],
+    stats: dict[str, int],
+) -> list[tuple[int, float, float, float, float]]:
+    kept: list[tuple[int, float, float, float, float]] = []
+    for box in boxes:
+        cid = box[0]
+        coords = (box[1], box[2], box[3], box[4])
+        if any(k[0] == cid and _box_iou_yolo(coords, (k[1], k[2], k[3], k[4])) >= 0.85 for k in kept):
+            stats["dropped_duplicate_boxes"] += 1
+            continue
+        kept.append(box)
+    return kept
 
 
 def _load_yolo_names(root: Path) -> dict[int, str]:
@@ -104,52 +198,94 @@ def _load_yolo_names(root: Path) -> dict[int, str]:
     return dict(enumerate(CANONICAL_CLASSES))
 
 
+def _discover_yolo_subroots(root: Path) -> list[tuple[Path, Path, dict[int, str]]]:
+    """Auto-detect nested YOLO data.yaml trees, images/labels pairs, or flat co-located dirs."""
+    discovered: list[tuple[Path, Path, dict[int, str]]] = []
+    seen_img_dirs: set[Path] = set()
+
+    yaml_roots = [root]
+    for yml in sorted(root.rglob("*.yaml")):
+        if yml.name in ("data.yaml", "dataset.yaml") and yml.parent not in yaml_roots:
+            yaml_roots.append(yml.parent)
+
+    for subroot in yaml_roots:
+        names = _load_yolo_names(subroot)
+        candidates: list[tuple[Path, Path]] = []
+        if (subroot / "images").is_dir() and (subroot / "labels").is_dir():
+            candidates.append((subroot / "images", subroot / "labels"))
+        for split in ("train", "valid", "val", "test"):
+            if (subroot / split / "images").is_dir() and (subroot / split / "labels").is_dir():
+                candidates.append((subroot / split / "images", subroot / split / "labels"))
+        for img_d, lbl_d in candidates:
+            resolved = img_d.resolve()
+            if resolved not in seen_img_dirs:
+                seen_img_dirs.add(resolved)
+                discovered.append((img_d, lbl_d, names))
+
+    # Also support flat folders where .jpg and .txt live together
+    for d in sorted({root, *[p.parent for p in root.rglob("*.txt") if p.name.lower() not in _IGNORED_TXT]}):
+        if not d.is_dir():
+            continue
+        resolved = d.resolve()
+        if resolved in seen_img_dirs:
+            continue
+        has_imgs = any(p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES for p in d.iterdir())
+        has_txts = any(
+            p.is_file() and p.suffix.lower() == ".txt" and p.name.lower() not in _IGNORED_TXT
+            for p in d.iterdir()
+        )
+        if has_imgs and has_txts:
+            seen_img_dirs.add(resolved)
+            discovered.append((d, d, _load_yolo_names(d)))
+
+    return discovered
+
+
 def _collect_yolo_source(
-    root: Path, source_idx: int, stats: dict[str, int]
+    root: Path,
+    source_idx: int,
+    stats: dict[str, int],
+    deduper: DHashDeduplicator,
+    *,
+    strict_quality: bool = True,
 ) -> list[dict]:
-    names_map = _load_yolo_names(root)
-    class_id_map = {cid: map_label_to_canonical_id(cname) for cid, cname in names_map.items()}
     samples: list[dict] = []
-
-    pair_dirs: list[tuple[Path, Path]] = []
-    if (root / "images").is_dir() and (root / "labels").is_dir():
-        pair_dirs.append((root / "images", root / "labels"))
-    for sub in ("train", "valid", "val", "test"):
-        if (root / sub / "images").is_dir() and (root / sub / "labels").is_dir():
-            pair_dirs.append((root / sub / "images", root / sub / "labels"))
-
-    for img_dir, lbl_dir in pair_dirs:
+    for img_dir, lbl_dir, names_map in _discover_yolo_subroots(root):
+        class_id_map = {cid: map_label_to_canonical_id(cname) for cid, cname in names_map.items()}
         for img_path in sorted(img_dir.iterdir()):
-            if img_path.suffix.lower() not in _IMAGE_SUFFIXES:
-                continue
-            ok, _, _ = _is_valid_image(img_path)
-            if not ok:
-                stats["dropped_corrupt_images"] += 1
+            if not img_path.is_file() or img_path.suffix.lower() not in _IMAGE_SUFFIXES:
                 continue
             lbl_path = lbl_dir / f"{img_path.stem}.txt"
+            if not lbl_path.is_file():
+                continue
+            ok, iw, ih = _check_image_quality(img_path, stats, deduper, strict_quality=strict_quality)
+            if not ok:
+                continue
+
             boxes: list[tuple[int, float, float, float, float]] = []
-            if lbl_path.is_file():
-                for line in lbl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    parts = line.strip().split()
-                    if len(parts) != 5:
-                        if parts:
-                            stats["dropped_bad_boxes"] += 1
-                        continue
-                    try:
-                        raw_cid = int(parts[0])
-                        xc, yc, bw, bh = (float(x) for x in parts[1:])
-                    except ValueError:
+            for line in lbl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.strip().split()
+                if len(parts) != 5:
+                    if parts:
                         stats["dropped_bad_boxes"] += 1
-                        continue
-                    mapped_cid = class_id_map.get(raw_cid)
-                    if mapped_cid is None:
-                        stats["dropped_unmapped_classes"] += 1
-                        continue
-                    valid = _validate_yolo_box(xc, yc, bw, bh)
-                    if valid is None:
-                        stats["dropped_bad_boxes"] += 1
-                        continue
+                    continue
+                try:
+                    raw_cid = int(parts[0])
+                    xc, yc, bw, bh = (float(x) for x in parts[1:])
+                except ValueError:
+                    stats["dropped_bad_boxes"] += 1
+                    continue
+                mapped_cid = class_id_map.get(raw_cid)
+                if mapped_cid is None:
+                    stats["dropped_unmapped_classes"] += 1
+                    continue
+                valid = _validate_yolo_box(
+                    xc, yc, bw, bh, iw, ih, stats, strict_quality=strict_quality
+                )
+                if valid is not None:
                     boxes.append((mapped_cid, *valid))
+
+            boxes = _dedup_image_boxes(boxes, stats)
             if not boxes:
                 stats["dropped_empty_positives"] += 1
                 continue
@@ -164,29 +300,54 @@ def _collect_yolo_source(
     return samples
 
 
-def _collect_voc_source(root: Path, source_idx: int, stats: dict[str, int]) -> list[dict]:
-    ann_dir = root / "Annotations"
-    img_dir = root / "JPEGImages" if (root / "JPEGImages").is_dir() else (root / "images")
-    if not ann_dir.is_dir() or not img_dir.is_dir():
-        return []
+def _find_voc_image(xml_path: Path, filename_text: str | None) -> Path | None:
+    stem = xml_path.stem
+    search_dirs = [
+        xml_path.parent,
+        xml_path.parent.parent / "JPEGImages",
+        xml_path.parent.parent / "images",
+    ]
+    if filename_text:
+        fname = Path(filename_text).name
+        for d in search_dirs:
+            cand = d / fname
+            if cand.is_file() and cand.suffix.lower() in _IMAGE_SUFFIXES:
+                return cand
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for suf in _IMAGE_SUFFIXES:
+            for cand in (d / f"{stem}{suf}", d / f"{stem}{suf.upper()}"):
+                if cand.is_file():
+                    return cand
+    return None
 
-    img_lookup = {
-        p.stem: p for p in img_dir.iterdir() if p.suffix.lower() in _IMAGE_SUFFIXES
-    }
+
+def _collect_voc_source(
+    root: Path,
+    source_idx: int,
+    stats: dict[str, int],
+    deduper: DHashDeduplicator,
+    *,
+    strict_quality: bool = True,
+) -> list[dict]:
     samples: list[dict] = []
-    for xml_path in sorted(ann_dir.glob("*.xml")):
-        img_path = img_lookup.get(xml_path.stem)
-        if img_path is None:
-            continue
-        ok, iw, ih = _is_valid_image(img_path)
-        if not ok:
-            stats["dropped_corrupt_images"] += 1
-            continue
+    seen_images: set[Path] = set()
+    for xml_path in sorted(root.rglob("*.xml")):
         try:
             tree = ET.parse(xml_path)
             xml_root = tree.getroot()
         except ET.ParseError:
             stats["dropped_corrupt_images"] += 1
+            continue
+
+        img_path = _find_voc_image(xml_path, xml_root.findtext("filename"))
+        if img_path is None or img_path.resolve() in seen_images:
+            continue
+        seen_images.add(img_path.resolve())
+
+        ok, iw, ih = _check_image_quality(img_path, stats, deduper, strict_quality=strict_quality)
+        if not ok:
             continue
 
         boxes: list[tuple[int, float, float, float, float]] = []
@@ -212,12 +373,13 @@ def _collect_voc_source(root: Path, source_idx: int, stats: dict[str, int]) -> l
             yc = ((ymin + ymax) * 0.5) / float(ih)
             bw = (xmax - xmin) / float(iw)
             bh = (ymax - ymin) / float(ih)
-            valid = _validate_yolo_box(xc, yc, bw, bh)
-            if valid is None:
-                stats["dropped_bad_boxes"] += 1
-                continue
-            boxes.append((mapped_cid, *valid))
+            valid = _validate_yolo_box(
+                xc, yc, bw, bh, iw, ih, stats, strict_quality=strict_quality
+            )
+            if valid is not None:
+                boxes.append((mapped_cid, *valid))
 
+        boxes = _dedup_image_boxes(boxes, stats)
         if not boxes:
             stats["dropped_empty_positives"] += 1
             continue
@@ -239,7 +401,7 @@ def sample_video_frames(
     every_n_frames: int = 30,
     max_per_video: int = 25,
 ) -> list[Path]:
-    """Sample frames from raw traffic videos for manual labeling or hard-negative review."""
+    """Sample frames from videos into out_frames_dir (never auto-labeled)."""
     out_frames_dir.mkdir(parents=True, exist_ok=True)
     saved: list[Path] = []
     if not videos_dir.is_dir():
@@ -304,17 +466,93 @@ def _split_groups(
         else:
             n_test -= 1
 
-    train_keys = keys[:n_train]
-    val_keys = keys[n_train : n_train + n_val]
-    test_keys = keys[n_train + n_val :]
-
-    for k in train_keys:
+    for k in keys[:n_train]:
         splits["train"].extend(grouped[k])
-    for k in val_keys:
+    for k in keys[n_train : n_train + n_val]:
         splits["valid"].extend(grouped[k])
-    for k in test_keys:
+    for k in keys[n_train + n_val :]:
         splits["test"].extend(grouped[k])
     return splits
+
+
+def _emit_train_rider_rois(
+    src_img: Path,
+    dest_stem: str,
+    boxes: list[tuple[int, float, float, float, float]],
+    img_out: Path,
+    lbl_out: Path,
+) -> tuple[int, dict[int, int]]:
+    """Emit padded zoomed motorcyclist crops with remapped child boxes for train split only."""
+    moto_boxes = [b for b in boxes if b[0] == 3]
+    child_boxes = [b for b in boxes if b[0] in (0, 1, 2)]
+    if not moto_boxes or not child_boxes:
+        return 0, {}
+
+    img = cv2.imread(str(src_img))
+    if img is None or img.size == 0:
+        return 0, {}
+    ih, iw = img.shape[:2]
+    emitted = 0
+    added_counts: dict[int, int] = defaultdict(int)
+
+    for m_idx, (_, mxc, myc, mbw, mbh) in enumerate(moto_boxes):
+        mx1 = (mxc - mbw / 2.0) * iw
+        my1 = (myc - mbh / 2.0) * ih
+        mx2 = (mxc + mbw / 2.0) * iw
+        my2 = (myc + mbh / 2.0) * ih
+        pad_x = max(12.0, (mx2 - mx1) * 0.15)
+        pad_y = max(12.0, (my2 - my1) * 0.15)
+        rx1 = max(0, round(mx1 - pad_x))
+        ry1 = max(0, round(my1 - pad_y))
+        rx2 = min(iw, round(mx2 + pad_x))
+        ry2 = min(ih, round(my2 + pad_y))
+        rw, rh = rx2 - rx1, ry2 - ry1
+        if rw < 32 or rh < 32:
+            continue
+
+        remapped: list[tuple[int, float, float, float, float]] = []
+        # Include the motorcyclist box itself in crop coordinates
+        for cid, xc, yc, bw, bh in [moto_boxes[m_idx], *child_boxes]:
+            bx1 = (xc - bw / 2.0) * iw
+            by1 = (yc - bh / 2.0) * ih
+            bx2 = (xc + bw / 2.0) * iw
+            by2 = (yc + bh / 2.0) * ih
+            b_area = max(1.0, (bx2 - bx1) * (by2 - by1))
+            ix1 = max(float(rx1), bx1)
+            iy1 = max(float(ry1), by1)
+            ix2 = min(float(rx2), bx2)
+            iy2 = min(float(ry2), by2)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter / b_area < 0.40:
+                continue
+            nxc = ((ix1 + ix2) * 0.5 - rx1) / float(rw)
+            nyc = ((iy1 + iy2) * 0.5 - ry1) / float(rh)
+            nbw = (ix2 - ix1) / float(rw)
+            nbh = (iy2 - iy1) / float(rh)
+            if nbw > 0.01 and nbh > 0.01:
+                remapped.append((cid, round(nxc, 6), round(nyc, 6), round(nbw, 6), round(nbh, 6)))
+
+        if sum(1 for b in remapped if b[0] in (0, 1, 2)) == 0:
+            continue
+
+        crop = img[ry1:ry2, rx1:rx2]
+        if min(crop.shape[:2]) < 256:
+            scale = 256.0 / float(min(crop.shape[:2]))
+            crop = cv2.resize(
+                crop,
+                (max(256, round(rw * scale)), max(256, round(rh * scale))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+
+        roi_stem = f"{dest_stem}_roi_{m_idx:02d}"
+        cv2.imwrite(str(img_out / f"{roi_stem}.jpg"), crop)
+        lbl_lines = [f"{cid} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}" for cid, xc, yc, bw, bh in remapped]
+        (lbl_out / f"{roi_stem}.txt").write_text("\n".join(lbl_lines) + "\n", encoding="utf-8")
+        for cid, *_ in remapped:
+            added_counts[cid] += 1
+        emitted += 1
+
+    return emitted, dict(added_counts)
 
 
 def prepare_custom_datasets(
@@ -323,40 +561,69 @@ def prepare_custom_datasets(
     voc_dirs: list[Path] | None = None,
     negatives_dir: Path | None = None,
     videos_dir: Path | None = None,
+    negative_videos_dir: Path | None = None,
     output_dir: Path,
     negative_ratio: float = 0.10,
+    strict_quality: bool = True,
+    emit_rider_rois: bool = False,
     seed: int = 42,
 ) -> dict:
-    """Merge, validate, split by group (80/10/10), and emit YOLO data.yaml + audit report."""
+    """Merge, quality-filter, deduplicate, group-split (80/10/10), and emit YOLO data.yaml."""
     stats = {
         "dropped_corrupt_images": 0,
+        "dropped_tiny_images": 0,
+        "dropped_blurry_images": 0,
+        "dropped_exposure_images": 0,
+        "dropped_dhash_duplicates": 0,
         "dropped_bad_boxes": 0,
+        "dropped_tiny_boxes": 0,
+        "dropped_extreme_aspect_boxes": 0,
+        "dropped_duplicate_boxes": 0,
         "dropped_unmapped_classes": 0,
         "dropped_empty_positives": 0,
         "negatives_included": 0,
-        "sampled_video_frames": 0,
+        "train_rider_rois_emitted": 0,
+        "to_label_video_frames": 0,
     }
+    deduper = DHashDeduplicator(max_hamming=4)
 
     positives: list[dict] = []
     for idx, ydir in enumerate(yolo_dirs or []):
-        positives.extend(_collect_yolo_source(Path(ydir), idx, stats))
+        positives.extend(
+            _collect_yolo_source(Path(ydir), idx, stats, deduper, strict_quality=strict_quality)
+        )
     for idx, vdir in enumerate(voc_dirs or []):
-        positives.extend(_collect_voc_source(Path(vdir), idx, stats))
+        positives.extend(
+            _collect_voc_source(Path(vdir), idx, stats, deduper, strict_quality=strict_quality)
+        )
 
+    out = Path(output_dir)
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    # Verified empty-road negative sources (image dir + verified vehicle-free negative videos)
     negatives: list[dict] = []
-    if negatives_dir and Path(negatives_dir).is_dir() and negative_ratio > 0:
-        neg_candidates = [
-            p
-            for p in sorted(Path(negatives_dir).rglob("*"))
-            if p.suffix.lower() in _IMAGE_SUFFIXES
-        ]
+    neg_candidates: list[Path] = []
+    if negatives_dir and Path(negatives_dir).is_dir():
+        neg_candidates.extend(
+            p for p in sorted(Path(negatives_dir).rglob("*")) if p.suffix.lower() in _IMAGE_SUFFIXES
+        )
+    if negative_videos_dir and Path(negative_videos_dir).is_dir():
+        neg_vid_frames_dir = out / "_neg_vid_frames_tmp"
+        neg_candidates.extend(
+            sample_video_frames(Path(negative_videos_dir), neg_vid_frames_dir)
+        )
+
+    if neg_candidates and negative_ratio > 0:
         max_negs = max(1, round(len(positives) * negative_ratio)) if positives else len(neg_candidates)
         rng = random.Random(seed)
         rng.shuffle(neg_candidates)
-        for p in neg_candidates[:max_negs]:
-            ok, _, _ = _is_valid_image(p)
+        for p in neg_candidates:
+            if len(negatives) >= max_negs:
+                break
+            ok, _, _ = _check_image_quality(p, stats, deduper, strict_quality=strict_quality)
             if not ok:
-                stats["dropped_corrupt_images"] += 1
                 continue
             negatives.append(
                 {
@@ -371,12 +638,10 @@ def prepare_custom_datasets(
     all_samples = positives + negatives
     splits = _split_groups(all_samples, seed=seed)
 
-    out = Path(output_dir)
-    if out.exists():
-        shutil.rmtree(out)
-
-    split_summary: dict[str, dict[str, int]] = {}
+    split_summary: dict[str, dict] = {}
     class_counts: Counter[str] = Counter()
+    per_split_classes: dict[str, dict[str, int]] = {}
+
     for split_name, items in splits.items():
         img_out = out / split_name / "images"
         lbl_out = out / split_name / "labels"
@@ -384,6 +649,7 @@ def prepare_custom_datasets(
         lbl_out.mkdir(parents=True, exist_ok=True)
         s_boxes = 0
         s_negs = 0
+        s_class_counts: Counter[str] = Counter()
         for idx, item in enumerate(items):
             src_img = Path(item["image_path"])
             has_collision = (lbl_out / f"{src_img.stem}.txt").exists() or any(
@@ -394,22 +660,44 @@ def prepare_custom_datasets(
             lbl_lines = []
             for cid, xc, yc, bw, bh in item["boxes"]:
                 lbl_lines.append(f"{cid} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}")
-                class_counts[CANONICAL_CLASSES[cid]] += 1
+                cname = CANONICAL_CLASSES[cid]
+                class_counts[cname] += 1
+                s_class_counts[cname] += 1
                 s_boxes += 1
             if item["is_negative"]:
                 s_negs += 1
             (lbl_out / f"{dest_stem}.txt").write_text(
                 "\n".join(lbl_lines) + ("\n" if lbl_lines else ""), encoding="utf-8"
             )
+
+            if emit_rider_rois and split_name == "train" and item["boxes"]:
+                roi_cnt, roi_cls = _emit_train_rider_rois(
+                    src_img, dest_stem, item["boxes"], img_out, lbl_out
+                )
+                stats["train_rider_rois_emitted"] += roi_cnt
+                for r_cid, r_n in roi_cls.items():
+                    cname = CANONICAL_CLASSES[r_cid]
+                    class_counts[cname] += r_n
+                    s_class_counts[cname] += r_n
+                    s_boxes += r_n
+
+        per_split_classes[split_name] = {c: int(s_class_counts.get(c, 0)) for c in CANONICAL_CLASSES}
         split_summary[split_name] = {
-            "images": len(items),
+            "images": len(items) + (stats["train_rider_rois_emitted"] if split_name == "train" else 0),
             "boxes": s_boxes,
             "negatives": s_negs,
+            "class_counts": per_split_classes[split_name],
         }
 
+    # Clean up temporary negative video frames directory after copying into splits
+    tmp_neg_dir = out / "_neg_vid_frames_tmp"
+    if tmp_neg_dir.exists():
+        shutil.rmtree(tmp_neg_dir)
+
+    # Unlabeled traffic videos go strictly to to_label/ (NEVER into train/valid/test)
     if videos_dir:
-        sampled = sample_video_frames(Path(videos_dir), out / "unlabeled_video_frames")
-        stats["sampled_video_frames"] = len(sampled)
+        sampled = sample_video_frames(Path(videos_dir), out / "to_label")
+        stats["to_label_video_frames"] = len(sampled)
 
     data_yaml = {
         "path": ".",
@@ -421,11 +709,28 @@ def prepare_custom_datasets(
     }
     (out / "data.yaml").write_text(yaml.safe_dump(data_yaml, sort_keys=False), encoding="utf-8")
 
+    # Post-build sanity warnings
+    warnings: list[str] = []
+    missing_classes: dict[str, list[str]] = {}
+    for split_check in ("train", "test"):
+        zero_cls = [c for c in CANONICAL_CLASSES if per_split_classes[split_check][c] == 0]
+        if zero_cls:
+            missing_classes[split_check] = zero_cls
+            msg = f"Split '{split_check}' has 0 boxes for classes: {', '.join(zero_cls)}"
+            warnings.append(msg)
+            _LOGGER.warning(msg)
+    if split_summary["test"]["images"] < 100:
+        msg = f"Holdout 'test' split has only {split_summary['test']['images']} images (< 100 recommended)."
+        warnings.append(msg)
+        _LOGGER.warning(msg)
+
     report = {
         "canonical_classes": CANONICAL_CLASSES,
-        "total_images": len(all_samples),
+        "total_images": sum(s["images"] for s in split_summary.values()),
         "splits": split_summary,
         "class_balance": {c: int(class_counts.get(c, 0)) for c in CANONICAL_CLASSES},
+        "missing_classes": missing_classes,
+        "warnings": warnings,
         **stats,
     }
     (out / "audit_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -433,15 +738,56 @@ def prepare_custom_datasets(
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     parser = argparse.ArgumentParser(
-        description="Merge & audit YOLO/VOC datasets into unified 4-class YOLO dataset."
+        description="Merge, quality-filter & audit YOLO/VOC datasets into a unified 4-class YOLO dataset."
     )
-    parser.add_argument("--yolo-dir", action="append", default=[], type=Path, help="Input YOLO dataset root")
-    parser.add_argument("--voc-dir", action="append", default=[], type=Path, help="Input Pascal VOC root")
-    parser.add_argument("--negatives-dir", type=Path, default=None, help="Directory of empty-road negatives")
-    parser.add_argument("--videos-dir", type=Path, default=None, help="Optional raw videos dir for frame sampling")
+    parser.add_argument(
+        "--yolo-dir",
+        action="extend",
+        nargs="+",
+        default=[],
+        type=Path,
+        help="One or more input YOLO dataset roots",
+    )
+    parser.add_argument(
+        "--voc-dir",
+        action="extend",
+        nargs="+",
+        default=[],
+        type=Path,
+        help="One or more input Pascal VOC dataset roots",
+    )
+    parser.add_argument(
+        "--negatives-dir",
+        type=Path,
+        default=None,
+        help="Directory of verified empty-road negative images",
+    )
+    parser.add_argument(
+        "--negative-videos-dir",
+        type=Path,
+        default=None,
+        help="Directory of verified vehicle-free background videos for hard negatives",
+    )
+    parser.add_argument(
+        "--videos-dir",
+        type=Path,
+        default=None,
+        help="Optional unlabeled traffic videos dir (exports frames strictly to to_label/)",
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("data/custom_dataset"), help="Output dataset dir")
     parser.add_argument("--negative-ratio", type=float, default=0.10, help="Target fraction of hard negatives")
+    parser.add_argument(
+        "--no-quality-gate",
+        action="store_true",
+        help="Disable strict dHash/blur/tiny-image/tiny-box quality filters",
+    )
+    parser.add_argument(
+        "--emit-rider-rois",
+        action="store_true",
+        help="Emit zoomed motorcyclist ROI crops with remapped child boxes into train split only",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Deterministic split seed")
     args = parser.parse_args()
 
@@ -450,8 +796,11 @@ def main() -> None:
         voc_dirs=args.voc_dir,
         negatives_dir=args.negatives_dir,
         videos_dir=args.videos_dir,
+        negative_videos_dir=args.negative_videos_dir,
         output_dir=args.output_dir,
         negative_ratio=args.negative_ratio,
+        strict_quality=not args.no_quality_gate,
+        emit_rider_rois=args.emit_rider_rois,
         seed=args.seed,
     )
     print("=== Custom 4-Class Dataset Audit Report ===")

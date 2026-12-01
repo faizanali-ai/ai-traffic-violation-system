@@ -1,6 +1,7 @@
 """Tests for Phase 2 custom training scripts and ready-to-swap 4-class + ONNX OCR backends."""
 
 import csv
+import json
 from pathlib import Path
 
 import cv2
@@ -9,10 +10,57 @@ import torch
 import yaml
 
 
-def _make_dummy_jpg(path: Path, w: int = 160, h: int = 120) -> None:
+def _make_dummy_jpg(path: Path, w: int = 320, h: int = 320, seed: int = 0) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    img = np.full((h, w, 3), 110, dtype=np.uint8)
+    rng = np.random.default_rng(seed)
+    img = rng.integers(50, 200, (h, w, 3), dtype=np.uint8)
+    # Add deterministic geometric structure so dHash differs per seed and Laplacian variance > 25
+    cv2.rectangle(img, (10 + (seed * 7) % 80, 10), (min(w - 5, 120 + (seed * 11) % 80), h // 2), (240, 240, 240), 2)
+    cv2.putText(img, f"S{seed}", (20, h - 30), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (20, 20, 20), 2)
     cv2.imwrite(str(path), img)
+
+
+def test_fetch_quality_datasets_with_mocked_kagglehub(tmp_path: Path, monkeypatch):
+    from scripts.fetch_quality_datasets import CURATED_SOURCES, fetch_quality_datasets
+
+    dl_root = tmp_path / "kh_cache"
+
+    def _fake_download(slug: str) -> str:
+        if slug == CURATED_SOURCES["car_plate_voc"]["slug"]:
+            raise RuntimeError("401 Unauthorized: simulated network/auth error")
+        d = dl_root / slug.replace("/", "_")
+        (d / "images").mkdir(parents=True, exist_ok=True)
+        (d / "labels").mkdir(parents=True, exist_ok=True)
+        _make_dummy_jpg(d / "images" / "sample_1.jpg", seed=1)
+        if "indian-vehicle" in slug:
+            (d / "sample_1.xml").write_text("<annotation></annotation>", encoding="utf-8")
+        else:
+            (d / "labels" / "sample_1.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+        return str(d)
+
+    out_dir = tmp_path / "raw_datasets"
+    unlabeled_src = tmp_path / "unlabeled_src"
+    _make_dummy_jpg(unlabeled_src / "raw_web_1.jpg", seed=99)
+
+    manifest = fetch_quality_datasets(
+        sources=["rider_helmet_plate", "indian_vehicle_voc", "car_plate_voc"],
+        output_dir=out_dir,
+        unlabeled_dirs=[unlabeled_src],
+        download_fn=_fake_download,
+    )
+
+    assert (out_dir / "manifest.json").is_file()
+    saved_manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert saved_manifest["sources"]["rider_helmet_plate"]["status"] == "downloaded"
+    assert saved_manifest["sources"]["rider_helmet_plate"]["image_count"] == 1
+    assert saved_manifest["sources"]["rider_helmet_plate"]["format"] == "YOLO"
+    assert saved_manifest["sources"]["indian_vehicle_voc"]["format"] == "VOC"
+    assert saved_manifest["sources"]["car_plate_voc"]["status"] == "failed"
+    assert "401" in saved_manifest["sources"]["car_plate_voc"]["error"]
+    # Unlabeled files go strictly to to_label/ without any .txt labels
+    assert (out_dir / "to_label" / "raw_web_1.jpg").is_file()
+    assert not list((out_dir / "to_label").glob("*.txt"))
+    _ = manifest
 
 
 def test_prepare_custom_datasets_merges_yolo_voc_negatives_and_prevents_leakage(tmp_path: Path):
@@ -26,60 +74,102 @@ def test_prepare_custom_datasets_merges_yolo_voc_negatives_and_prevents_leakage(
         yaml.safe_dump({"names": {0: "With Helmet", 1: "head", 2: "number_plate", 3: "rider"}}),
         encoding="utf-8",
     )
+    seed_ctr = 10
     for grp in ("cam1", "cam2", "cam3", "cam4", "cam5", "cam6"):
         for fidx in range(2):
+            seed_ctr += 1
             stem = f"{grp}_frame_{fidx:03d}"
-            _make_dummy_jpg(yolo_src / "images" / f"{stem}.jpg")
+            _make_dummy_jpg(yolo_src / "images" / f"{stem}.jpg", w=320, h=320, seed=seed_ctr)
             (yolo_src / "labels" / f"{stem}.txt").write_text(
-                "0 0.5 0.2 0.2 0.2\n1 0.5 0.4 0.15 0.15\n2 0.5 0.8 0.2 0.1\n3 0.5 0.5 0.4 0.7\n"
-                "0 1.5 0.5 0.0 0.2\n",  # invalid box -> must be dropped
+                "0 0.5 0.25 0.2 0.2\n1 0.5 0.35 0.15 0.15\n2 0.5 0.8 0.2 0.1\n3 0.5 0.5 0.6 0.8\n"
+                "0 1.5 0.5 0.0 0.2\n"      # out-of-bounds/zero-width bad box
+                "0 0.5 0.25 0.01 0.01\n"   # tiny <10x10px box
+                "2 0.5 0.8 0.9 0.05\n"     # extreme aspect >12:1 box
+                "0 0.5 0.25 0.2 0.2\n",    # duplicate IoU >= 0.85 box
                 encoding="utf-8",
             )
 
-    # Corrupt label/image check
+    # Corrupt label/image + quality-gate rejections (tiny, blurry, black, dHash duplicate)
     (yolo_src / "images" / "bad_frame_001.jpg").write_bytes(b"not-an-image")
     (yolo_src / "labels" / "bad_frame_001.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
 
-    # Source 2: VOC XML dataset
+    _make_dummy_jpg(yolo_src / "images" / "tiny_img.jpg", w=120, h=120, seed=500)
+    (yolo_src / "labels" / "tiny_img.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    blur_img = np.full((320, 320, 3), 120, dtype=np.uint8)
+    cv2.imwrite(str(yolo_src / "images" / "blur_img.jpg"), blur_img)
+    (yolo_src / "labels" / "blur_img.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    black_img = np.zeros((320, 320, 3), dtype=np.uint8)
+    cv2.imwrite(str(yolo_src / "images" / "black_img.jpg"), black_img)
+    (yolo_src / "labels" / "black_img.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    # Near-duplicate of cam1_frame_000 (seed=11) -> caught by dHash dedup
+    _make_dummy_jpg(yolo_src / "images" / "dup_dhash.jpg", w=320, h=320, seed=11)
+    (yolo_src / "labels" / "dup_dhash.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    # Source 2: VOC XML dataset (same-folder XML+JPG layout)
     voc_src = tmp_path / "raw_voc"
-    (voc_src / "JPEGImages").mkdir(parents=True)
-    (voc_src / "Annotations").mkdir(parents=True)
+    voc_src.mkdir(parents=True)
     for idx in range(4):
         stem = f"voc_clip_{idx}_frame_001"
-        _make_dummy_jpg(voc_src / "JPEGImages" / f"{stem}.jpg", w=200, h=100)
-        (voc_src / "Annotations" / f"{stem}.xml").write_text(
+        _make_dummy_jpg(voc_src / f"{stem}.jpg", w=320, h=320, seed=200 + idx)
+        (voc_src / f"{stem}.xml").write_text(
             """<annotation>
-  <size><width>200</width><height>100</height></size>
-  <object><name>without helmet</name><bndbox><xmin>20</xmin><ymin>10</ymin><xmax>60</xmax><ymax>50</ymax></bndbox></object>
-  <object><name>license_plate</name><bndbox><xmin>80</xmin><ymin>60</ymin><xmax>140</xmax><ymax>90</ymax></bndbox></object>
+  <size><width>320</width><height>320</height></size>
+  <object><name>without helmet</name><bndbox><xmin>40</xmin><ymin>20</ymin><xmax>100</xmax><ymax>90</ymax></bndbox></object>
+  <object><name>license_plate</name><bndbox><xmin>100</xmin><ymin>200</ymin><xmax>180</xmax><ymax>240</ymax></bndbox></object>
 </annotation>""",
             encoding="utf-8",
         )
 
-    # Hard negatives (empty road backgrounds) + stem collision across .jpg and .png
-    _make_dummy_jpg(yolo_src / "images" / "dup_stem.jpg")
+    # Stem collision across .jpg and .png
+    _make_dummy_jpg(yolo_src / "images" / "dup_stem.jpg", w=320, h=320, seed=301)
     (yolo_src / "labels" / "dup_stem.txt").write_text("0 0.5 0.2 0.2 0.2\n", encoding="utf-8")
-    png_path = voc_src / "JPEGImages" / "dup_stem.png"
-    cv2.imwrite(str(png_path), np.full((100, 200, 3), 110, dtype=np.uint8))
-    (voc_src / "Annotations" / "dup_stem.xml").write_text(
+    png_img = np.random.default_rng(302).integers(40, 210, (320, 320, 3), dtype=np.uint8)
+    cv2.rectangle(png_img, (20, 20), (220, 220), (250, 250, 250), 3)
+    cv2.imwrite(str(voc_src / "dup_stem.png"), png_img)
+    (voc_src / "dup_stem.xml").write_text(
         """<annotation>
-  <size><width>200</width><height>100</height></size>
-  <object><name>without helmet</name><bndbox><xmin>20</xmin><ymin>10</ymin><xmax>60</xmax><ymax>50</ymax></bndbox></object>
+  <size><width>320</width><height>320</height></size>
+  <object><name>without helmet</name><bndbox><xmin>40</xmin><ymin>20</ymin><xmax>100</xmax><ymax>90</ymax></bndbox></object>
 </annotation>""",
         encoding="utf-8",
     )
 
     neg_dir = tmp_path / "negatives"
     for idx in range(5):
-        _make_dummy_jpg(neg_dir / f"empty_road_{idx}.jpg")
+        _make_dummy_jpg(neg_dir / f"empty_road_{idx}.jpg", w=320, h=320, seed=400 + idx)
+
+    # Unlabeled traffic video -> must go to to_label/ (NOT training negatives)
+    unlabeled_vids = tmp_path / "unlabeled_vids"
+    unlabeled_vids.mkdir()
+    vw = cv2.VideoWriter(str(unlabeled_vids / "traffic.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (320, 320))
+    for i in range(4):
+        frm = np.random.default_rng(700 + i).integers(40, 210, (320, 320, 3), dtype=np.uint8)
+        vw.write(frm)
+    vw.release()
+
+    # Verified empty-road negative video -> becomes hard negative frames
+    neg_vids = tmp_path / "neg_vids"
+    neg_vids.mkdir()
+    nvw = cv2.VideoWriter(str(neg_vids / "empty_road_cam.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (320, 320))
+    for i in range(2):
+        frm = np.random.default_rng(800 + i).integers(40, 210, (320, 320, 3), dtype=np.uint8)
+        cv2.line(frm, (0, 160 + i * 20), (320, 160 + i * 20), (240, 240, 240), 3)
+        nvw.write(frm)
+    nvw.release()
 
     out_dir = tmp_path / "merged_dataset"
     report = prepare_custom_datasets(
         yolo_dirs=[yolo_src],
         voc_dirs=[voc_src],
         negatives_dir=neg_dir,
+        videos_dir=unlabeled_vids,
+        negative_videos_dir=neg_vids,
         output_dir=out_dir,
-        negative_ratio=0.10,
+        negative_ratio=0.20,
+        emit_rider_rois=True,
         seed=42,
     )
 
@@ -88,8 +178,24 @@ def test_prepare_custom_datasets_merges_yolo_voc_negatives_and_prevents_leakage(
     assert data_cfg["nc"] == 4
     assert [data_cfg["names"][i] for i in range(4)] == CANONICAL_CLASSES
     assert report["dropped_bad_boxes"] >= 12
+    assert report["dropped_tiny_boxes"] >= 12
+    assert report["dropped_extreme_aspect_boxes"] >= 12
+    assert report["dropped_duplicate_boxes"] >= 12
     assert report["dropped_corrupt_images"] == 1
+    assert report["dropped_tiny_images"] >= 1
+    assert report["dropped_blurry_images"] >= 1
+    assert report["dropped_exposure_images"] >= 1
+    assert report["dropped_dhash_duplicates"] >= 1
     assert report["negatives_included"] >= 1
+    assert report["train_rider_rois_emitted"] >= 1
+    assert report["warnings"]  # < 100 test images triggers sanity warning
+    assert list((out_dir / "to_label").glob("*.jpg"))
+    assert not list((out_dir / "to_label").glob("*.txt"))
+
+    # Zoomed rider ROIs must only be in train split, never in valid or test
+    assert list((out_dir / "train" / "images").glob("*_roi_*"))
+    assert not list((out_dir / "valid" / "images").glob("*_roi_*"))
+    assert not list((out_dir / "test" / "images").glob("*_roi_*"))
 
     # Both dup_stem.jpg and dup_stem.png must preserve distinct label files
     all_lbl_files = list((out_dir).glob("*/labels/dup_stem*.txt"))
@@ -98,7 +204,7 @@ def test_prepare_custom_datasets_merges_yolo_voc_negatives_and_prevents_leakage(
     # Verify zero group leakage across splits (cam1_frame_000 & cam1_frame_001 in same split)
     split_groups: dict[str, set[str]] = {}
     for split in ("train", "valid", "test"):
-        stems = [p.stem for p in (out_dir / split / "images").glob("*.jpg")]
+        stems = [p.stem for p in (out_dir / split / "images").glob("*.jpg") if "_roi_" not in p.stem]
         assert len(stems) > 0
         groups = {s.split("_frame_")[0] for s in stems}
         split_groups[split] = groups
@@ -114,10 +220,32 @@ def test_generate_indian_plates_produces_1line_2line_csv_and_merges_real(tmp_pat
     csv_lines = ["image_path,plate_text"]
     for idx in range(10):
         rp = real_dir / f"real_{idx:02d}.jpg"
-        _make_dummy_jpg(rp, w=120, h=40)
+        _make_dummy_jpg(rp, w=120, h=40, seed=900 + idx)
         csv_lines.append(f"{rp},mh-12 ab {1000 + idx}")
+    # Tiny/blurry/invalid real crops that must be filtered out
+    _make_dummy_jpg(real_dir / "too_small.jpg", w=20, h=10, seed=950)
+    csv_lines.append(f"{real_dir / 'too_small.jpg'},MH12AB9999")
+    blur_plate = np.full((40, 120, 3), 128, dtype=np.uint8)
+    cv2.imwrite(str(real_dir / "too_blurry.jpg"), blur_plate)
+    csv_lines.append(f"{real_dir / 'too_blurry.jpg'},MH12AB8888")
+
     real_csv = real_dir / "real.csv"
     real_csv.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+
+    # Also test --real-voc-dir extraction (matching saisirishan/indian-vehicle-dataset VOC XMLs)
+    real_voc = tmp_path / "real_voc"
+    real_voc.mkdir()
+    for idx in range(5):
+        vimg = real_voc / f"voc_plate_{idx}.jpg"
+        _make_dummy_jpg(vimg, w=320, h=240, seed=960 + idx)
+        (real_voc / f"voc_plate_{idx}.xml").write_text(
+            f"""<annotation>
+  <filename>voc_plate_{idx}.jpg</filename>
+  <object><name>TS09CD{2000 + idx}</name><bndbox><xmin>40</xmin><ymin>80</ymin><xmax>200</xmax><ymax>140</ymax></bndbox></object>
+  <object><name>INVALID</name><bndbox><xmin>40</xmin><ymin>80</ymin><xmax>200</xmax><ymax>140</ymax></bndbox></object>
+</annotation>""",
+            encoding="utf-8",
+        )
 
     out_dir = tmp_path / "plates_out"
     summary = generate_indian_plates_dataset(
@@ -125,13 +253,20 @@ def test_generate_indian_plates_produces_1line_2line_csv_and_merges_real(tmp_pat
         num_samples=12,
         two_line_ratio=0.5,
         real_csv=real_csv,
+        real_voc_dirs=[real_voc],
         real_upsample=3,
         seed=7,
     )
     assert summary["synthetic_count"] == 12
-    assert summary["real_count"] == 10
+    assert summary["real_count"] == 15
+    assert summary["real_dropped_small"] >= 1
+    assert summary["real_dropped_blur"] >= 1
+    assert summary["real_dropped_invalid_text"] >= 1
     assert summary["two_line_count"] >= 1
     assert summary["one_line_count"] >= 1
+    assert summary["split_breakdown"]["train"]["real"] > 0
+    assert summary["split_breakdown"]["val"]["real"] > 0
+    assert summary["split_breakdown"]["test"]["real"] > 0
     assert (out_dir / "annotations.csv").is_file()
 
     # Verify real-plate upsampling happens ONLY in train (zero leakage into val/test)
