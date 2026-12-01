@@ -30,7 +30,11 @@ CANONICAL_CLASSES = ["helmet", "no_helmet", "license_plate", "motorcyclist"]
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _IGNORED_TXT = {"classes.txt", "readme.txt", "notes.txt", "license.txt"}
 _HEAD_WORD_RE = re.compile(r"\bhead\b")
-_INDIAN_PLATE_TEXT_RE = re.compile(r"^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{3,4}$")
+_INDIAN_STATE_CODES = frozenset({
+    "AN", "AP", "AR", "AS", "BR", "CG", "CH", "DD", "DL", "DN", "GA", "GJ", "HP",
+    "HR", "JH", "JK", "KA", "KL", "LA", "LD", "MH", "ML", "MN", "MP", "MZ", "NL",
+    "OD", "OR", "PB", "PY", "RJ", "SK", "TN", "TR", "TS", "UK", "UP", "WB",
+})
 _FRAME_SUFFIX_RE = re.compile(r"(?:_frame_\d+|_f\d+|\.rf\.[A-Za-z0-9]+|_\d{4,})$", re.IGNORECASE)
 
 _HELMET_ALIASES = frozenset({"with helmet", "helmet", "wearing helmet", "hardhat"})
@@ -57,7 +61,11 @@ def map_label_to_canonical_id(raw_label: str) -> int | None:
     if norm in _PLATE_ALIASES or "plate" in norm or "licence" in norm:
         return 2  # license_plate
     compact = re.sub(r"[^A-Z0-9]", "", raw_label.upper())
-    if _INDIAN_PLATE_TEXT_RE.match(compact):
+    if (
+        4 <= len(compact) <= 10
+        and compact[:2] in _INDIAN_STATE_CODES
+        and any(c.isdigit() for c in compact)
+    ):
         return 2  # license_plate (e.g. VOC datasets where <name> holds plate text)
     if norm in _MOTORCYCLIST_ALIASES or any(
         t in norm for t in ("motorcyclist", "rider", "motorbike", "motorcycle", "two wheeler")
@@ -182,19 +190,25 @@ def _dedup_image_boxes(
     return kept
 
 
-def _load_yolo_names(root: Path) -> dict[int, str]:
-    for cand in (root / "data.yaml", root / "dataset.yaml"):
+def _load_yolo_names(root: Path, fallback_root: Path | None = None) -> dict[int, str]:
+    yaml_cands = [root / "data.yaml", root / "dataset.yaml"] + sorted(root.glob("*.yaml"))
+    for cand in yaml_cands:
         if cand.is_file():
             cfg = yaml.safe_load(cand.read_text(encoding="utf-8")) or {}
-            names = cfg.get("names", {})
-            if isinstance(names, list):
-                return {idx: str(name) for idx, name in enumerate(names)}
-            if isinstance(names, dict):
-                return {int(k): str(v) for k, v in names.items()}
+            if isinstance(cfg, dict) and "names" in cfg:
+                names = cfg["names"]
+                if isinstance(names, list):
+                    return {idx: str(name) for idx, name in enumerate(names)}
+                if isinstance(names, dict):
+                    return {int(k): str(v) for k, v in names.items()}
     classes_txt = root / "classes.txt"
     if classes_txt.is_file():
         lines = [ln.strip() for ln in classes_txt.read_text(encoding="utf-8").splitlines() if ln.strip()]
         return dict(enumerate(lines))
+    check_name = (fallback_root or root).name.lower()
+    if "plate" in check_name:
+        _LOGGER.info("No YAML/classes.txt in %s; mapping class 0 -> license_plate.", root)
+        return {0: "license_plate"}
     return dict(enumerate(CANONICAL_CLASSES))
 
 
@@ -205,11 +219,12 @@ def _discover_yolo_subroots(root: Path) -> list[tuple[Path, Path, dict[int, str]
 
     yaml_roots = [root]
     for yml in sorted(root.rglob("*.yaml")):
-        if yml.name in ("data.yaml", "dataset.yaml") and yml.parent not in yaml_roots:
+        cfg = yaml.safe_load(yml.read_text(encoding="utf-8")) or {}
+        if isinstance(cfg, dict) and "names" in cfg and yml.parent not in yaml_roots:
             yaml_roots.append(yml.parent)
 
     for subroot in yaml_roots:
-        names = _load_yolo_names(subroot)
+        names = _load_yolo_names(subroot, fallback_root=root)
         candidates: list[tuple[Path, Path]] = []
         if (subroot / "images").is_dir() and (subroot / "labels").is_dir():
             candidates.append((subroot / "images", subroot / "labels"))
@@ -236,7 +251,7 @@ def _discover_yolo_subroots(root: Path) -> list[tuple[Path, Path, dict[int, str]
         )
         if has_imgs and has_txts:
             seen_img_dirs.add(resolved)
-            discovered.append((d, d, _load_yolo_names(d)))
+            discovered.append((d, d, _load_yolo_names(d, fallback_root=root)))
 
     return discovered
 
