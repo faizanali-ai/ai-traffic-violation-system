@@ -36,6 +36,10 @@ def test_classify_helmet_label_checks_negative_terms_first():
     assert classify_helmet_label("no-helmet") == "no_helmet"
     assert classify_helmet_label("No_Helmet") == "no_helmet"
     assert classify_helmet_label("head") == "no_helmet"
+    assert classify_helmet_label("bare_head") == "no_helmet"
+    assert classify_helmet_label("headlight") == "unknown"
+    assert classify_helmet_label("overhead") == "unknown"
+    assert classify_helmet_label("overhead_helmet") == "helmet"
     assert classify_helmet_label("With helmet") == "helmet"
     assert classify_helmet_label("helmet") == "helmet"
     assert classify_helmet_label("motorcycle") == "unknown"
@@ -151,7 +155,15 @@ def test_anpr_anti_fabrication_and_preprocessing():
 
     crop = np.full((30, 80, 3), 60, dtype=np.uint8)
     enhanced = preprocess_plate_crop(crop)
-    assert enhanced.shape[0] >= 70 and enhanced.shape[1] >= 180
+    assert 80 <= enhanced.shape[0] <= 140 and enhanced.shape[1] >= 180
+
+    med_crop = np.full((110, 260, 3), 60, dtype=np.uint8)
+    med_enhanced = preprocess_plate_crop(med_crop)
+    assert med_enhanced.shape[:2] == (110, 260)
+
+    big_crop = np.full((260, 600, 3), 60, dtype=np.uint8)
+    big_enhanced = preprocess_plate_crop(big_crop)
+    assert big_enhanced.shape[0] == 140
 
 
 def test_low_light_privacy_blur_and_evidence_artifacts(tmp_path: Path, monkeypatch):
@@ -303,3 +315,96 @@ def test_exclusive_rider_ownership_and_tiny_head_rejection():
         )
         == "uncertain"
     )
+
+
+def test_helmet_ioa_best_plate_entry_and_trajectory_jitter_guard():
+    # Small helmet inside large head_box has IoU ~0.06 (<0.1) but IoA=1.0 (>=0.35) -> helmet
+    assert (
+        fuse_helmet_evidence(
+            train2_helmets=[([30, 20, 60, 50], 0.65)],
+            verify_preds=[],
+            head_box=[0, 0, 100, 150],
+        )
+        == "helmet"
+    )
+    # Barely touching helmet (overlap 10x40=400 out of 1600 -> IoA=0.25 < 0.35) must not match
+    assert (
+        fuse_helmet_evidence(
+            train2_helmets=[([90, 20, 130, 60], 0.65)],
+            verify_preds=[],
+            head_box=[0, 0, 100, 150],
+        )
+        == "uncertain"
+    )
+
+    # BestFrameSelector preserves plate detections from a slightly less sharp frame in best_plate_entry
+    selector = BestFrameSelector()
+    noisy_sharp = np.zeros((160, 160, 3), dtype=np.uint8)
+    noisy_sharp[::2, ::2] = 255
+    plate_frame = np.zeros((160, 160, 3), dtype=np.uint8)
+    cv2.rectangle(plate_frame, (20, 40), (120, 120), (200, 200, 200), 2)
+
+    assert selector.consider(1, noisy_sharp, [0, 0, 160, 160], raw_frame=noisy_sharp, frame_idx=0)
+    assert not selector.consider(1, plate_frame, [0, 0, 160, 160], raw_frame=plate_frame, frame_idx=1)
+    selector.attach_plate_boxes(1, 1, [[30, 90, 110, 115]])
+
+    best = selector.get_best(1)
+    best_plate = selector.get_best_plate(1)
+    assert best is not None and best["frame_idx"] == 0
+    assert best_plate is not None
+    assert best_plate["frame_idx"] == 1
+    assert best_plate["plate_boxes"] == [[30, 90, 110, 115]]
+
+    # TrajectoryAnalyzer jitter guard suppresses tiny wobbles across stop_line_y
+    traj_jitter = TrajectoryAnalyzer(stop_line_y=200, analysis_fps=10.0)
+    for idx, y in enumerate([201, 199, 201, 199, 201, 199]):
+        assert traj_jitter.update(1, [100, y - 20, 160, y + 20], frame_idx=idx) == []
+
+    # Low-FPS / strided TrajectoryAnalyzer still detects crossing & wrong-side
+    traj_strided = TrajectoryAnalyzer(
+        stop_line_y=200, permitted_direction="down", analysis_fps=2.0, stride=12
+    )
+    events = []
+    for idx, y in zip([0, 12, 24], [240, 210, 180]):
+        events.extend(traj_strided.update(2, [100, y - 20, 160, y + 20], frame_idx=idx))
+    assert "Stop-Line Violation" in events
+    assert "Wrong-Side Driving" in events
+
+
+def test_anpr_multiline_sort_weighted_conf_and_api_fallback(monkeypatch):
+    import app.vision.anpr as anpr_mod
+    from app.vision.models_loader import INFERENCE_LOCK
+
+    lock_states_in_http: list[bool] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"results": [{"plate": "", "score": 0.1}]}
+
+    def _fake_post(*_a, **_kw):
+        lock_states_in_http.append(INFERENCE_LOCK.locked())
+        return _FakeResp()
+
+    monkeypatch.setattr(anpr_mod.requests, "post", _fake_post)
+
+    class _MultiLineOCR:
+        def readtext(self, _img, **_kw):
+            return [
+                ([[10, 50], [90, 50], [90, 80], [10, 80]], "AB1234", 0.90),
+                ([[55, 10], [95, 10], [95, 40], [55, 40]], "09", 0.80),
+                ([[10, 10], [50, 10], [50, 40], [10, 40]], "TS", 0.50),
+            ]
+
+    crop = np.full((100, 200, 3), 230, dtype=np.uint8)
+    res = recognize_plate(
+        crop,
+        plate_boxes=[[0, 0, 200, 100]],
+        ocr_reader=_MultiLineOCR(),
+        api_key="dummy-key",
+    )
+    assert lock_states_in_http == [False]
+    assert res["plate_text"] == "TS09AB1234"
+    # Weighted mean: (2*0.50 + 2*0.80 + 6*0.90) / 10 = 0.80
+    assert res["ocr_confidence"] == 0.8

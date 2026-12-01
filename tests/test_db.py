@@ -207,6 +207,7 @@ def test_dashboard_stats_evaluation_and_export_df(db_ctx):
         stats = get_dashboard_stats(s)
         assert stats["total_vehicles"] == 3
         assert stats["total_motorcycles"] == 2
+        assert stats["unique_vehicles"] == 3
         assert stats["total_violations"] == 2
         assert stats["no_helmet_count"] == 1
         assert stats["triple_riding_count"] == 1
@@ -272,6 +273,10 @@ def test_evidence_zip_and_retention_purge_safety(db_ctx):
             assert "EVT_0001_plate.jpg" in names
             meta = json.loads(zf.read("metadata.json"))
             assert meta["violation"]["event_id"] == v_old.event_id
+            assert meta["evidence"]["image_path"] == "EVT_0001.jpg"
+            assert meta["evidence"]["number_plate_crop"] == "EVT_0001_plate.jpg"
+            assert meta["evidence"]["image_sha256"] is not None
+            assert len(meta["evidence"]["image_sha256"]) == 64
 
         # Outside-root file must NOT be included in ZIP
         zip_outside = create_evidence_zip(s, v_outside.event_id, allowed_root=ev_dir)
@@ -525,7 +530,7 @@ def test_resolve_duplicate_violation_keeps_most_accurate_only(tmp_path: Path):
         assert rows[0]["registration_number"] == "MH12AB1234"
         assert img_high.exists()
 
-        # 4th run: DIFFERENT photo/video & DIFFERENT vehicle_id, but SAME plate + violation -> deduplicated!
+        # 4th run: DIFFERENT source_hash (cross-day / different video) with SAME plate + violation -> NOT deduplicated (repeat offender!)
         img_other = ev_dir / "other.jpg"
         img_other.write_bytes(b"other")
         existing, should_insert = resolve_duplicate_violation(
@@ -539,7 +544,8 @@ def test_resolve_duplicate_violation_keeps_most_accurate_only(tmp_path: Path):
             allowed_root=tmp_path,
         )
         assert should_insert is True
-        assert not img_high.exists()
+        assert existing is None
+        assert img_high.exists()
         create_violation_with_evidence(
             s,
             vehicle_id="BIKE_099",
@@ -553,6 +559,97 @@ def test_resolve_duplicate_violation_keeps_most_accurate_only(tmp_path: Path):
             source_hash="hash_other_video",
         )
         rows = list_violations(s)
-        assert len(rows) == 1
-        assert rows[0]["vehicle_id"] == "BIKE_099"
-        assert rows[0]["confidence_score"] == 0.95
+        assert len(rows) == 2
+        assert get_repeat_offender_counts(s) == {"MH12AB1234": 2}
+
+        # 5th run: Approved record with same (source_hash, vehicle_id, violation_type) is NEVER overwritten/deleted
+        submit_verification(s, rows[0]["event_id"], "Approved", reviewer_name="Officer Rao")
+        existing_app, should_insert_app = resolve_duplicate_violation(
+            s,
+            source_hash="hash_other_video",
+            vehicle_id="BIKE_099",
+            violation_type="No Helmet",
+            confidence_score=0.99,
+            ocr_confidence=0.99,
+            registration_number="MH12AB1234",
+            allowed_root=tmp_path,
+        )
+        assert should_insert_app is False
+        assert existing_app is not None
+        assert existing_app.verification_status == "Approved"
+        assert img_other.exists()
+
+
+def test_sqlite_pragmas_session_cache_migration_csv_and_interrupted_runs(tmp_path: Path):
+    import hashlib
+    import sqlite3
+
+    from app.db.database import (
+        get_session_factory,
+        mark_interrupted_runs,
+        sanitize_csv_cell,
+        sanitize_dataframe_for_csv,
+    )
+
+    # Legacy SQLite DB missing new columns
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.executescript(
+        """
+        CREATE TABLE cameras (camera_id VARCHAR(64) PRIMARY KEY, camera_name VARCHAR(128), location VARCHAR(256), video_source VARCHAR(512), created_at DATETIME);
+        CREATE TABLE processing_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, video_name VARCHAR(256), camera_id VARCHAR(64), status VARCHAR(32), progress FLOAT, total_frames INTEGER, processed_frames INTEGER, processing_fps FLOAT, duration_sec FLOAT, total_vehicles INTEGER, total_motorcycles INTEGER, total_violations INTEGER, plates_recognized INTEGER, avg_ocr_latency_ms FLOAT, output_video_path VARCHAR(512), error_message TEXT, started_at DATETIME, finished_at DATETIME);
+        CREATE TABLE violations (event_id VARCHAR(32) PRIMARY KEY, vehicle_id VARCHAR(64), vehicle_type VARCHAR(64), violation_type VARCHAR(64), registration_number VARCHAR(32), ocr_confidence FLOAT, rider_count INTEGER, timestamp DATETIME, confidence_score FLOAT, camera_id VARCHAR(64), run_id INTEGER, verification_status VARCHAR(32), created_at DATETIME);
+        CREATE TABLE evidence (evidence_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id VARCHAR(32) UNIQUE, image_path VARCHAR(512), raw_image_path VARCHAR(512), video_path VARCHAR(512), number_plate_crop VARCHAR(512), created_at DATETIME);
+        CREATE TABLE verifications (verification_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id VARCHAR(32), reviewer_status VARCHAR(32), corrected_plate VARCHAR(32), reviewer_notes TEXT, reviewed_at DATETIME);
+        """
+    )
+    conn.close()
+
+    engine = create_db_engine(f"sqlite:///{legacy_db}")
+    init_db(engine)
+
+    # Verify busy_timeout=5000 and cached sessionmaker
+    with engine.connect() as c:
+        busy = c.exec_driver_sql("PRAGMA busy_timeout;").scalar()
+        assert busy == 5000
+    assert get_session_factory(engine) is get_session_factory(engine)
+
+    img = tmp_path / "ev.jpg"
+    img.write_bytes(b"forensic-bytes")
+    expected_sha = hashlib.sha256(b"forensic-bytes").hexdigest()
+
+    with get_session(engine) as s:
+        upsert_camera(s, "CAM_01", "Cam 1")
+        r1 = ProcessingRun(video_name="a.mp4", camera_id="CAM_01", status="running")
+        r2 = ProcessingRun(video_name="b.mp4", camera_id="CAM_01", status="completed")
+        s.add_all([r1, r2])
+        s.flush()
+
+        create_violation_with_evidence(
+            s,
+            vehicle_id="BIKE_001",
+            vehicle_type="Motorcycle",
+            violation_type="No Helmet",
+            registration_number="=CMD|'/C calc'!A0",
+            confidence_score=0.9,
+            camera_id="CAM_01",
+            image_path=str(img),
+        )
+        submit_verification(s, "EVT_0001", "Approved", reviewer_name="Inspector Meera")
+        detail = get_violation_detail(s, "EVT_0001")
+        assert detail["evidence"]["image_sha256"] == expected_sha
+        assert detail["verifications"][0]["reviewer_name"] == "Inspector Meera"
+
+        interrupted_cnt = mark_interrupted_runs(s)
+        assert interrupted_cnt == 1
+        assert r1.status == "interrupted"
+        assert r2.status == "completed"
+
+        df = export_violations_df(s)
+        safe_df = sanitize_dataframe_for_csv(df)
+        assert safe_df.iloc[0]["registration_number"] == "'=CMD|'/C calc'!A0"
+
+    for dangerous in ("=SUM(A1)", "+1+1", "-cmd", "@SUM", "\tcmd", "\rcmd"):
+        assert sanitize_csv_cell(dangerous).startswith("'")
+    assert sanitize_csv_cell("MH10AB1234") == "MH10AB1234"
+    engine.dispose()

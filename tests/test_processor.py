@@ -477,3 +477,230 @@ def test_calibration_frame_and_every_frame_video_precision(tmp_path: Path, monke
     assert res["status"] == "completed"
     assert res["processed_frames"] == 6
     assert coco_calls["n"] == 6
+
+
+def test_single_image_dual_violations_safe_vehicle_upsert_and_fallback_counts(
+    tmp_path: Path, monkeypatch
+):
+    import app.vision.evidence as ev_mod
+    import app.vision.processor as proc_mod
+    from app.db.database import get_dashboard_stats
+
+    monkeypatch.setattr(ev_mod, "EVIDENCE_DIR", tmp_path / "evidence")
+    monkeypatch.setattr(ev_mod, "CLIPS_DIR", tmp_path / "clips")
+    monkeypatch.setattr(ev_mod, "PLATES_DIR", tmp_path / "plates")
+    monkeypatch.setattr(proc_mod, "VIDEOS_DIR", tmp_path / "videos")
+    monkeypatch.setattr(proc_mod, "PLATE_RECOGNIZER_API_KEY", "")
+    for d in ("evidence", "clips", "plates", "videos"):
+        (tmp_path / d).mkdir()
+
+    img_path = tmp_path / "triple_nohelmet.jpg"
+    rng = np.random.default_rng(11)
+    cv2.imwrite(str(img_path), rng.integers(40, 210, (400, 700, 3), dtype=np.uint8))
+
+    class _Boxes:
+        def __init__(self, xyxy, cls_ids, confs):
+            self.xyxy = torch.tensor(xyxy, dtype=torch.float32)
+            self.cls = torch.tensor(cls_ids, dtype=torch.float32)
+            self.conf = torch.tensor(confs, dtype=torch.float32)
+            self.id = None
+
+        def __len__(self):
+            return len(self.xyxy)
+
+    class _CocoDetStub:
+        def __call__(self, _frame, **kw):
+            if kw.get("conf", 0.5) <= 0.25:
+                return [type("R", (), {"boxes": None})()]
+            # 1 COCO Motorcycle with 3 riders + 1 Car (safe)
+            boxes = _Boxes(
+                [
+                    [80, 150, 280, 290],   # motorcycle
+                    [95, 70, 145, 220],    # rider 1
+                    [150, 70, 200, 220],   # rider 2
+                    [205, 75, 255, 225],   # rider 3
+                    [480, 180, 620, 310],  # car
+                ],
+                [3, 0, 0, 0, 2],
+                [0.92, 0.90, 0.89, 0.88, 0.93],
+            )
+            return [type("R", (), {"boxes": boxes})()]
+
+    class _CustomStub:
+        names = {0: "helmet", 1: "license_plate", 2: "motorcyclist"}
+
+        def __call__(self, inp, **_kw):
+            # Batch call on ROI vs full image
+            if isinstance(inp, list):
+                return [type("R", (), {"boxes": _Boxes([[80, 190, 150, 220]], [1], [0.9])})() for _ in inp]
+            # Full image also detects an unmatched fallback motorcyclist at [310, 120, 420, 300] with helmet
+            boxes = _Boxes(
+                [
+                    [310, 120, 420, 300],
+                    [340, 130, 385, 170],
+                ],
+                [2, 0],
+                [0.88, 0.85],
+            )
+            return [type("R", (), {"boxes": boxes})()]
+
+    class _VerifyStub:
+        names = {0: "helmet", 1: "without helmet"}
+
+        def __call__(self, inp, **_kw):
+            if isinstance(inp, list):
+                # Rider 2 unhelmeted inside ROI
+                boxes = _Boxes([[95, 25, 145, 85]], [1], [0.88])
+                return [type("R", (), {"boxes": boxes})() for _ in inp]
+            # Fallback motorcyclist has helmet
+            boxes = _Boxes([[30, 15, 75, 60]], [0], [0.85])
+            return [type("R", (), {"boxes": boxes})()]
+
+    class _OCRStub:
+        def __init__(self):
+            self.calls = 0
+
+        def readtext(self, _img, **_kw):
+            self.calls += 1
+            return [(None, "TS09XY1234", 0.91)]
+
+    ocr_stub = _OCRStub()
+    monkeypatch.setattr(proc_mod, "get_coco_image_model", lambda: _CocoDetStub())
+    monkeypatch.setattr(proc_mod, "get_custom_traffic_model", lambda: _CustomStub())
+    monkeypatch.setattr(proc_mod, "get_helmet_verify_model", lambda: _VerifyStub())
+    monkeypatch.setattr(proc_mod, "get_plate_fallback_model", lambda: None)
+    monkeypatch.setattr(proc_mod, "get_ocr_reader", lambda: ocr_stub)
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'dual.db'}")
+    init_db(engine)
+
+    res = process_single_image(img_path, camera_id="CAM_DUAL", engine=engine, save_to_db=True)
+    vtypes = {v["violation_type"] for v in res["violations"]}
+    assert vtypes == {"Triple Riding", "No Helmet"}
+    # ANPR called once per motorcycle (1 COCO moto + 1 fallback moto = 2, NOT 3)
+    assert ocr_stub.calls == 2
+    # Fallback motorcyclist included in counts: 2 COCO vehicles (moto+car) + 1 fallback = 3; 2 motorcycles
+    assert res["total_vehicles"] == 3
+    assert res["total_motorcycles"] == 2
+    # Safe car + safe fallback motorcyclist + violating moto all persisted in vehicles table
+    with get_session(engine) as s:
+        stats = get_dashboard_stats(s)
+        assert stats["total_vehicles"] == 3
+        assert stats["total_motorcycles"] == 2
+
+
+def test_video_dual_violations_dedup_count_and_rolling_cap(tmp_path: Path, monkeypatch):
+    import app.vision.evidence as ev_mod
+    import app.vision.processor as proc_mod
+    from app.vision.benchmark import run_dataset_benchmark as _bench_fn
+    from app.vision.image_pipeline import process_single_image as _img_fn
+    from app.vision.job_manager import JobManager as _JM
+    from app.vision.persistence_bridge import _persist_violation as _pv_fn
+    from app.vision.video_pipeline import process_video as _vid_fn
+
+    assert _vid_fn is proc_mod.process_video
+    assert _img_fn is proc_mod.process_single_image
+    assert _JM is proc_mod.JobManager
+    assert _bench_fn is proc_mod.run_dataset_benchmark
+    assert callable(_pv_fn)
+
+    monkeypatch.setattr(ev_mod, "EVIDENCE_DIR", tmp_path / "evidence")
+    monkeypatch.setattr(ev_mod, "CLIPS_DIR", tmp_path / "clips")
+    monkeypatch.setattr(ev_mod, "PLATES_DIR", tmp_path / "plates")
+    monkeypatch.setattr(proc_mod, "VIDEOS_DIR", tmp_path / "videos")
+    monkeypatch.setattr(proc_mod, "PLATE_RECOGNIZER_API_KEY", "")
+    for d in ("evidence", "clips", "plates", "videos"):
+        (tmp_path / d).mkdir()
+
+    # 60 FPS video (20 frames) to test rolling_buffer FPS cap + dual violation + dedup count
+    vid_path = tmp_path / "videos" / "fast60.mp4"
+    writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 60.0, (640, 360))
+    rng = np.random.default_rng(3)
+    for _ in range(20):
+        writer.write(rng.integers(30, 220, (360, 640, 3), dtype=np.uint8))
+    writer.release()
+
+    class _Boxes:
+        def __init__(self, xyxy, cls_ids, confs, tids=None):
+            self.xyxy = torch.tensor(xyxy, dtype=torch.float32)
+            self.cls = torch.tensor(cls_ids, dtype=torch.float32)
+            self.conf = torch.tensor(confs, dtype=torch.float32)
+            self.id = torch.tensor(tids, dtype=torch.float32) if tids is not None else None
+
+        def __len__(self):
+            return len(self.xyxy)
+
+    class _CocoStub:
+        predictor = None
+
+        def track(self, _frame, **_kw):
+            boxes = _Boxes(
+                [
+                    [80, 150, 280, 280],
+                    [95, 70, 145, 220],
+                    [150, 70, 200, 220],
+                    [205, 75, 255, 225],
+                ],
+                [3, 0, 0, 0],
+                [0.92, 0.90, 0.89, 0.88],
+                [1, 10, 11, 12],
+            )
+            return [type("R", (), {"boxes": boxes})()]
+
+    class _CustomStub:
+        names = {0: "helmet", 1: "license_plate"}
+
+        def __call__(self, crops, **_kw):
+            boxes = _Boxes([[80, 180, 150, 210]], [1], [0.9])
+            return [type("R", (), {"boxes": boxes})() for _ in crops]
+
+    class _VerifyStub:
+        names = {0: "helmet", 1: "without helmet"}
+
+        def __call__(self, crops, **_kw):
+            boxes = _Boxes([[95, 25, 145, 85]], [1], [0.9])
+            return [type("R", (), {"boxes": boxes})() for _ in crops]
+
+    class _OCRStub:
+        def readtext(self, _img, **_kw):
+            return [(None, "KA01AB1234", 0.92)]
+
+    monkeypatch.setattr(proc_mod, "get_coco_model", lambda: _CocoStub())
+    monkeypatch.setattr(proc_mod, "get_coco_image_model", lambda: lambda *a, **k: [type("R", (), {"boxes": None})()])
+    monkeypatch.setattr(proc_mod, "get_custom_traffic_model", lambda: _CustomStub())
+    monkeypatch.setattr(proc_mod, "get_helmet_verify_model", lambda: _VerifyStub())
+    monkeypatch.setattr(proc_mod, "get_plate_fallback_model", lambda: None)
+    monkeypatch.setattr(proc_mod, "get_ocr_reader", lambda: _OCRStub())
+    monkeypatch.setattr(proc_mod, "reset_coco_tracker", lambda *_a, **_k: None)
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'vdual.db'}")
+    init_db(engine)
+
+    res1 = process_video(
+        video_path=vid_path,
+        camera_id="CAM_60",
+        target_analysis_fps=15.0,
+        engine=engine,
+    )
+    assert res1["total_violations"] == 2  # Triple Riding + No Helmet
+
+    # Verify rolling_buffer capped clip frame rate (~12 FPS -> <= 5 frames out of 20 at 60 FPS)
+    with get_session(engine) as s:
+        rows = list_violations(s)
+        assert len(rows) == 2
+        clip_path = rows[0]["video_path"]
+        assert clip_path and Path(clip_path).is_file()
+        cap = cv2.VideoCapture(clip_path)
+        clip_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        cap.release()
+        assert 2 <= clip_frames <= 6
+
+    # Re-run exact same video with lower confidence -> deduped -> total_violations must be 0
+    res2 = process_video(
+        video_path=vid_path,
+        camera_id="CAM_60",
+        target_analysis_fps=15.0,
+        conf_threshold=0.35,
+        engine=engine,
+    )
+    assert res2["total_violations"] == 0

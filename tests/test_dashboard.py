@@ -180,3 +180,374 @@ def test_sync_split_photo_selection_allows_empty_and_drops_stale(tmp_path: Path)
     state = {"photo_sample_select": [p2]}
     sync_split_photo_selection(state, split_a)
     assert state["photo_sample_select"] == [p2]
+
+
+def test_polling_reruns_app_scope_and_deferred_mp4_download(tmp_path: Path, monkeypatch):
+    import app.dashboard.views_monitor as vm
+
+    out_mp4 = tmp_path / "annotated_run_1.mp4"
+    out_mp4.write_bytes(b"mp4-bytes")
+
+    rerun_calls: list[dict] = []
+    download_calls: list[dict] = []
+
+    class _DummyCol:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def markdown(self, *args, **kwargs):
+            pass
+
+        def image(self, *args, **kwargs):
+            pass
+
+        def video(self, *args, **kwargs):
+            pass
+
+        def info(self, *args, **kwargs):
+            pass
+
+        def caption(self, *args, **kwargs):
+            pass
+
+        def dataframe(self, *args, **kwargs):
+            pass
+
+        def download_button(self, label, **kwargs):
+            download_calls.append({"label": label, **kwargs})
+            return False
+
+    class _FakeSt:
+        session_state: dict = {}
+
+        def rerun(self, **kwargs):
+            rerun_calls.append(kwargs)
+
+        def progress(self, *args, **kwargs):
+            pass
+
+        def columns(self, spec):
+            n = len(spec) if isinstance(spec, (list, tuple)) else int(spec)
+            return [_DummyCol() for _ in range(n)]
+
+        def markdown(self, *args, **kwargs):
+            pass
+
+        def error(self, *args, **kwargs):
+            pass
+
+        def video(self, *args, **kwargs):
+            pass
+
+        def download_button(self, label, **kwargs):
+            download_calls.append({"label": label, **kwargs})
+            return False
+
+        def caption(self, *args, **kwargs):
+            pass
+
+        def dataframe(self, *args, **kwargs):
+            pass
+
+        def info(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(vm, "st", _FakeSt())
+    import app.dashboard.theme as theme_mod
+    monkeypatch.setattr(theme_mod, "st", vm.st)
+
+    class _DoneJobManager:
+        def is_running(self):
+            return False
+
+        def get_status(self, run_id):
+            return {
+                "run_id": run_id,
+                "video_name": "sample.mp4",
+                "status": "completed",
+                "progress": 1.0,
+                "processed_frames": 10,
+                "total_frames": 10,
+                "processing_fps": 12.0,
+                "total_vehicles": 2,
+                "total_motorcycles": 1,
+                "total_violations": 0,
+                "output_video_path": str(out_mp4),
+            }
+
+        def get_latest_preview_jpeg(self):
+            return None
+
+        def get_recent_events(self):
+            return []
+
+        def get_last_error(self):
+            return None
+
+    # Calling the unwrapped fragment body directly
+    fn = getattr(vm._render_live_video_monitor_polling, "__wrapped__", vm._render_live_video_monitor_polling)
+    fn(1, _DoneJobManager())
+
+    assert rerun_calls == [{"scope": "app"}]
+    assert len(download_calls) == 1
+    assert callable(download_calls[0]["data"])
+    assert download_calls[0]["data"]() == b"mp4-bytes"
+
+
+def test_corrupt_video_shows_error_and_delete_button_and_caches_calibration(
+    tmp_path: Path, monkeypatch
+):
+    import app.dashboard.views_monitor as vm
+    from app.db.database import create_db_engine, init_db
+
+    corrupt_vid = tmp_path / "video_uploads" / "bad.mp4"
+    corrupt_vid.parent.mkdir(parents=True)
+    corrupt_vid.write_bytes(b"not-a-valid-mp4")
+
+    errors: list[str] = []
+    buttons: list[str] = []
+    clear_calls: list[dict] = []
+
+    class _DummyCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def radio(self, *args, **kwargs):
+            return "Upload Video"
+
+        def file_uploader(self, *args, **kwargs):
+            return None
+
+        def text_input(self, *args, **kwargs):
+            return "CAM_01"
+
+        def slider(self, *args, **kwargs):
+            return kwargs.get("value", 10)
+
+        def toggle(self, *args, **kwargs):
+            return kwargs.get("value", False)
+
+        def error(self, msg, *args, **kwargs):
+            errors.append(msg)
+
+        def info(self, *args, **kwargs):
+            pass
+
+        def button(self, label, *args, **kwargs):
+            buttons.append(label)
+            return label == "Delete Staged Video"
+
+        def success(self, *args, **kwargs):
+            pass
+
+    class _FakeSt:
+        session_state = {"last_video_path": str(corrupt_vid)}
+
+        def columns(self, spec):
+            n = len(spec) if isinstance(spec, (list, tuple)) else int(spec)
+            return [_DummyCtx() for _ in range(n)]
+
+        def radio(self, *args, **kwargs):
+            return "Upload Video"
+
+        def file_uploader(self, *args, **kwargs):
+            return None
+
+        def text_input(self, *args, **kwargs):
+            return "CAM_01"
+
+        def slider(self, *args, **kwargs):
+            return kwargs.get("value", 10)
+
+        def toggle(self, *args, **kwargs):
+            return kwargs.get("value", False)
+
+        def divider(self):
+            pass
+
+        def info(self, *args, **kwargs):
+            pass
+
+        def error(self, msg, *args, **kwargs):
+            errors.append(msg)
+
+        def button(self, label, *args, **kwargs):
+            buttons.append(label)
+            return label == "Delete Staged Video"
+
+        def success(self, *args, **kwargs):
+            pass
+
+        def rerun(self, **kwargs):
+            pass
+
+        def markdown(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(vm, "st", _FakeSt())
+    import app.dashboard.theme as theme_mod
+    monkeypatch.setattr(theme_mod, "st", vm.st)
+
+    cal_calls = {"n": 0}
+
+    def _fake_extract(path, *, low_light=False):
+        cal_calls["n"] += 1
+        return None, {}
+
+    monkeypatch.setattr(vm, "extract_video_calibration_frame", _fake_extract)
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'ui.db'}")
+    init_db(engine)
+
+    class _IdleJM:
+        def is_running(self):
+            return False
+
+        def get_active_run_id(self):
+            return None
+
+        def get_status(self, run_id):
+            return None
+
+    vm.render_video_tab(
+        engine=engine,
+        job_manager=_IdleJM(),
+        save_uploaded_file_fn=lambda f, d: corrupt_vid,
+        clear_staged_uploads_fn=lambda **kw: (clear_calls.append(kw) or 1),
+        videos_dir=tmp_path,
+    )
+    assert any("bad.mp4" in e or "corrupt" in e.lower() or "decode" in e.lower() for e in errors)
+    assert "Delete Staged Video" in buttons
+    assert len(clear_calls) == 1
+
+    # Verify calibration caching helper keys by (str(path), mtime_ns, low_light)
+    vm.get_cached_calibration_frame.clear()
+    vm.get_cached_calibration_frame(str(corrupt_vid), corrupt_vid.stat().st_mtime_ns, False)
+    vm.get_cached_calibration_frame(str(corrupt_vid), corrupt_vid.stat().st_mtime_ns, False)
+    assert cal_calls["n"] == 2  # 1 from render_video_tab + 1 cached call
+    vm.get_cached_calibration_frame(str(corrupt_vid), corrupt_vid.stat().st_mtime_ns, True)
+    assert cal_calls["n"] == 3
+
+
+def test_local_date_range_to_utc_and_records_csv_sanitization(tmp_path: Path, monkeypatch):
+    from datetime import UTC, date, datetime
+    from datetime import time as dt_time
+
+    import app.dashboard.views_forensics as vf
+    from app.db.database import (
+        create_db_engine,
+        create_violation_with_evidence,
+        get_session,
+        init_db,
+        upsert_camera,
+    )
+
+    # Verify local_date_range_to_utc converts local boundaries to naive UTC matching Python's local tz
+    d0 = date(2026, 6, 15)
+    d1 = date(2026, 6, 15)
+    utc_from, utc_to = vf.local_date_range_to_utc((d0, d1))
+    expected_from = datetime.combine(d0, dt_time.min).astimezone().astimezone(UTC).replace(tzinfo=None)
+    expected_to = datetime.combine(d1, dt_time.max).astimezone().astimezone(UTC).replace(tzinfo=None)
+    assert utc_from == expected_from
+    assert utc_to == expected_to
+    assert vf.local_date_range_to_utc(()) == (None, None)
+
+    # Verify render_records_tab neutralizes formula injection in downloaded CSV
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'csv_sec.db'}")
+    init_db(engine)
+    img = tmp_path / "ev.jpg"
+    img.write_bytes(b"img")
+    with get_session(engine) as s:
+        upsert_camera(s, "CAM_01", "Cam 1")
+        create_violation_with_evidence(
+            s,
+            vehicle_id="BIKE_001",
+            vehicle_type="Motorcycle",
+            violation_type="No Helmet",
+            registration_number="=HYPERLINK(\"http://evil\",\"click\")",
+            confidence_score=0.9,
+            camera_id="CAM_01",
+            image_path=str(img),
+        )
+
+    downloads: list[dict] = []
+
+    class _Col:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def selectbox(self, _label, opts, **_kw):
+            return opts[0]
+
+        def text_input(self, *_a, **_kw):
+            return ""
+
+        def date_input(self, *_a, **_kw):
+            return ()
+
+        def download_button(self, label, **kwargs):
+            downloads.append({"label": label, **kwargs})
+            return False
+
+        def multiselect(self, *_a, **_kw):
+            return []
+
+        def checkbox(self, *_a, **_kw):
+            return False
+
+        def button(self, *_a, **_kw):
+            return False
+
+    class _Expander:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeSt:
+        session_state: dict = {}
+
+        def columns(self, spec):
+            n = len(spec) if isinstance(spec, (list, tuple)) else int(spec)
+            return [_Col() for _ in range(n)]
+
+        def markdown(self, *_a, **_kw):
+            pass
+
+        def dataframe(self, *_a, **_kw):
+            pass
+
+        def expander(self, *_a, **_kw):
+            return _Expander()
+
+        def info(self, *_a, **_kw):
+            pass
+
+        def button(self, *_a, **_kw):
+            return False
+
+        def multiselect(self, *_a, **_kw):
+            return []
+
+        def checkbox(self, *_a, **_kw):
+            return False
+
+    monkeypatch.setattr(vf, "st", _FakeSt())
+    import app.dashboard.theme as theme_mod
+    monkeypatch.setattr(theme_mod, "st", vf.st)
+
+    vf.render_records_tab(engine, lambda: None)
+    csv_dl = [d for d in downloads if d["label"] == "Download CSV"][0]
+    csv_text = csv_dl["data"].decode("utf-8")
+    assert "'=HYPERLINK" in csv_text
+    assert "\n=HYPERLINK" not in csv_text and ",=HYPERLINK" not in csv_text

@@ -1,5 +1,6 @@
 """Thread-safe model singletons, tracker reset, and helmet label normalization."""
 
+import re
 import threading
 from typing import Any
 
@@ -13,13 +14,16 @@ from app.config import (
 _MODEL_LOCK = threading.Lock()
 INFERENCE_LOCK = threading.Lock()
 _CACHE: dict[str, Any] = {}
+_HEAD_WORD_RE = re.compile(r"\bhead\b")
 
 
 def classify_helmet_label(raw_label: str) -> str:
     """Normalize heterogeneous helmet model labels, checking negative terms first."""
     norm = raw_label.strip().lower().replace("-", " ").replace("_", " ")
     norm = " ".join(norm.split())
-    if any(neg in norm for neg in ("without", "no helmet", "nohelmet", "head")):
+    if any(neg in norm for neg in ("without", "no helmet", "nohelmet")) or _HEAD_WORD_RE.search(
+        norm
+    ):
         return "no_helmet"
     if "helmet" in norm:
         return "helmet"

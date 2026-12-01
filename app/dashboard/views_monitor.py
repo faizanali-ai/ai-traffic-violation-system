@@ -42,6 +42,25 @@ from app.vision.processor import (
 _VIDEO_SUFFIXES = {".mp4", ".avi", ".mov", ".mkv"}
 
 
+def _deferred_file_bytes(file_path: str | Path) -> Callable[[], bytes]:
+    """Return a zero-arg callable that reads file bytes only when download is clicked."""
+    target = Path(file_path)
+
+    def _read() -> bytes:
+        return target.read_bytes()
+
+    return _read
+
+
+@st.cache_data(show_spinner=False)
+def get_cached_calibration_frame(
+    video_path_str: str, mtime_ns: int, low_light: bool
+) -> tuple[Any, dict]:
+    """Cache Frame-1 calibration extraction keyed by path, mtime, and low-light toggle."""
+    _ = mtime_ns
+    return extract_video_calibration_frame(video_path_str, low_light=low_light)
+
+
 def sync_split_photo_selection(
     session_state: dict[str, Any],
     sample_photos: list[Path],
@@ -571,7 +590,7 @@ def _render_video_run_panel(run_id: int, status_info: dict, job_manager: Any) ->
                 st.video(out_path)
                 st.download_button(
                     "Download Annotated Video (.mp4)",
-                    data=Path(out_path).read_bytes(),
+                    data=_deferred_file_bytes(out_path),
                     file_name=Path(out_path).name,
                     mime="video/mp4",
                     key=f"dl_video_run_{run_id}",
@@ -603,7 +622,7 @@ def _render_live_video_monitor_polling(run_id: int, job_manager: Any) -> None:
     if not status_info:
         return
     if status_info["status"] != "running" and not job_manager.is_running():
-        st.rerun()
+        st.rerun(scope="app")
     _render_video_run_panel(run_id, status_info, job_manager)
 
 
@@ -679,11 +698,12 @@ def render_video_tab(
                 video_path = Path(st.session_state["last_video_path"])
 
     low_light_val = bool(st.session_state.get("vid_low_light", False))
-    cal_frame, cal_meta = (
-        extract_video_calibration_frame(video_path, low_light=low_light_val)
-        if video_path is not None
-        else (None, {})
-    )
+    if video_path is not None and video_path.is_file():
+        cal_frame, cal_meta = get_cached_calibration_frame(
+            str(video_path), video_path.stat().st_mtime_ns, low_light_val
+        )
+    else:
+        cal_frame, cal_meta = (None, {})
 
     left, right = st.columns([1.05, 2.15])
     stop_line_y: int | None = None
@@ -826,10 +846,22 @@ def render_video_tab(
                 )
                 st.success(f"Deleted {removed} staged video(s).")
                 st.rerun()
-        elif video_path is None:
-            st.info(
-                "Select a staged reference video or upload an MP4/AVI/MOV/MKV file to calibrate Stop-Line / Flow Direction and start live tracking."
+        else:
+            st.error(
+                f"Could not decode `{video_path.name}`. The video file may be corrupt or use an unsupported codec."
             )
+            if video_source == "Upload Video" and st.button(
+                "Delete Staged Video",
+                disabled=is_running,
+                key="vid_corrupt_delete_btn",
+            ):
+                removed = clear_staged_uploads_fn(
+                    subdir="video_uploads",
+                    nonce_key="video_uploader_nonce",
+                    result_keys=("last_video_path",),
+                )
+                st.success(f"Deleted {removed} staged video(s).")
+                st.rerun()
 
     active_run_id = st.session_state.get("active_video_run_id") or job_manager.get_active_run_id()
     if active_run_id is not None:
@@ -875,7 +907,7 @@ def render_video_tab(
             st.video(str(out_p))
             st.download_button(
                 "Download Full Annotated Video",
-                data=out_p.read_bytes(),
+                data=_deferred_file_bytes(out_p),
                 file_name=out_p.name,
                 mime="video/mp4",
                 key=f"dl_history_vid_{chosen_run['run_id']}",

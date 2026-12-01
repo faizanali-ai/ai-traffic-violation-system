@@ -38,6 +38,7 @@ from app.db.database import (
     get_default_engine,
     get_session,
     init_db,
+    mark_interrupted_runs,
 )
 from app.vision.processor import JobManager
 
@@ -54,6 +55,8 @@ inject_civic_theme()
 def get_runtime():
     engine = get_default_engine()
     init_db(engine)
+    with get_session(engine) as s:
+        mark_interrupted_runs(s)
     return engine
 
 

@@ -113,6 +113,9 @@ class Evidence(Base):
     raw_image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     video_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     number_plate_crop: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    image_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    raw_image_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    video_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive)
 
     violation: Mapped["Violation"] = relationship(back_populates="evidence")
@@ -126,6 +129,7 @@ class Verification(Base):
         ForeignKey("violations.event_id", ondelete="CASCADE"), index=True
     )
     reviewer_status: Mapped[str] = mapped_column(String(32))
+    reviewer_name: Mapped[str] = mapped_column(String(128), default="Operator")
     corrected_plate: Mapped[str | None] = mapped_column(String(32), nullable=True)
     reviewer_notes: Mapped[str] = mapped_column(Text, default="")
     reviewed_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive)

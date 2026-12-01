@@ -1,8 +1,8 @@
 """Forensic ledger, evidence inspection, human-in-the-loop triage, and evaluation views."""
 
 import html
-from collections.abc import Callable
-from datetime import datetime
+from collections.abc import Callable, Sequence
+from datetime import UTC, date, datetime
 from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
@@ -37,9 +37,25 @@ from app.db.database import (
     list_violations,
     purge_old_evidence,
     reset_all_records,
+    sanitize_dataframe_for_csv,
     submit_verification,
 )
 from app.vision.processor import run_dataset_benchmark
+
+
+def local_date_range_to_utc(dates: Sequence[date]) -> tuple[datetime | None, datetime | None]:
+    """Convert UI local calendar date bounds to naive UTC datetimes matching DB timestamps."""
+    date_from = (
+        datetime.combine(dates[0], dt_time.min).astimezone().astimezone(UTC).replace(tzinfo=None)
+        if len(dates) >= 1
+        else None
+    )
+    date_to = (
+        datetime.combine(dates[1], dt_time.max).astimezone().astimezone(UTC).replace(tzinfo=None)
+        if len(dates) >= 2
+        else None
+    )
+    return date_from, date_to
 
 
 def render_records_tab(engine: Any, clear_zip_cache_fn: Callable[[], None]) -> None:
@@ -69,8 +85,7 @@ def render_records_tab(engine: Any, clear_zip_cache_fn: Callable[[], None]) -> N
     f_plate = f4.text_input("Registration Search", placeholder="e.g. MH10", key="rec_filter_plate")
     f_dates = f5.date_input("Date Range", value=(), key="rec_filter_dates")
 
-    date_from = datetime.combine(f_dates[0], dt_time.min) if len(f_dates) >= 1 else None
-    date_to = datetime.combine(f_dates[1], dt_time.max) if len(f_dates) >= 2 else None
+    date_from, date_to = local_date_range_to_utc(f_dates)
 
     with get_session(engine) as s:
         filtered = list_violations(
@@ -118,9 +133,10 @@ def render_records_tab(engine: Any, clear_zip_cache_fn: Callable[[], None]) -> N
     st.dataframe(pd.DataFrame(display_rows), use_container_width=True, hide_index=True)
 
     d1, d2, _ = st.columns([1.4, 1.4, 3.2])
+    safe_csv_df = sanitize_dataframe_for_csv(df_export)
     d1.download_button(
         "Download CSV",
-        data=df_export.to_csv(index=False).encode("utf-8"),
+        data=safe_csv_df.to_csv(index=False).encode("utf-8"),
         file_name="traffic_violations.csv",
         mime="text/csv",
         use_container_width=True,
@@ -468,6 +484,11 @@ def render_verification_tab(engine: Any, clear_zip_cache_fn: Callable[[], None])
                 ),
                 placeholder="e.g. MH10AB1234",
             )
+            reviewer_name = st.text_input(
+                "Reviewer Name",
+                value="Operator",
+                placeholder="e.g. Inspector Meera",
+            )
             notes = st.text_area(
                 "Reviewer Notes",
                 placeholder="Document visibility, rider count, or reason for approval/rejection...",
@@ -484,6 +505,7 @@ def render_verification_tab(engine: Any, clear_zip_cache_fn: Callable[[], None])
                         decision,
                         reviewer_notes=notes,
                         corrected_plate=plate_arg,
+                        reviewer_name=reviewer_name,
                     )
                 clear_zip_cache_fn()
                 st.session_state["ver_flash_msg"] = f"Saved `{decision}` decision for {event_id}."

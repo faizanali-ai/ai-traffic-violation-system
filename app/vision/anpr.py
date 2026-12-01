@@ -10,6 +10,8 @@ import cv2
 import numpy as np
 import requests
 
+from app.vision.models_loader import INFERENCE_LOCK
+
 _LOGGER = logging.getLogger(__name__)
 _PLATE_ALNUM_RE = re.compile(r"[^A-Z0-9]")
 _PLATE_ALLOWLIST = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -37,17 +39,82 @@ def validate_plate_text(
 
 
 def preprocess_plate_crop(crop_bgr: np.ndarray) -> np.ndarray:
-    """Upscale 2.5x and apply LAB CLAHE + mild sharpening for small/dim plates."""
+    """Normalize plate crop height to 80-140px and apply LAB CLAHE + mild sharpening."""
     if crop_bgr is None or crop_bgr.size == 0:
         return crop_bgr
-    upscaled = cv2.resize(crop_bgr, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
-    lab = cv2.cvtColor(upscaled, cv2.COLOR_BGR2LAB)
+    h, w = crop_bgr.shape[:2]
+    target_h = 80 if h < 80 else (140 if h > 140 else h)
+    if target_h != h and h > 0:
+        scale = target_h / float(h)
+        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        resized = cv2.resize(
+            crop_bgr,
+            (max(1, round(w * scale)), target_h),
+            interpolation=interp,
+        )
+    else:
+        resized = crop_bgr
+    lab = cv2.cvtColor(resized, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
     l_eq = clahe.apply(l_ch)
     enhanced = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
     kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], dtype=np.float32)
     return cv2.filter2D(enhanced, -1, kernel)
+
+
+def _sort_and_aggregate_ocr_hits(ocr_hits: Sequence[Any]) -> tuple[str, float]:
+    """Sort multi-line OCR boxes by (row_band, x_min) and weight confidence by char length."""
+    if not ocr_hits:
+        return "", 0.0
+
+    parsed: list[tuple[float, float, float, str, float]] = []
+    heights: list[float] = []
+    has_all_boxes = True
+    for hit in ocr_hits:
+        box, text, conf = hit[0], str(hit[1]), float(hit[2])
+        if box is None or len(box) == 0:
+            has_all_boxes = False
+            break
+        xs = [float(pt[0]) for pt in box]
+        ys = [float(pt[1]) for pt in box]
+        x_min = min(xs)
+        y_center = 0.5 * (min(ys) + max(ys))
+        h = max(1.0, max(ys) - min(ys))
+        heights.append(h)
+        parsed.append((y_center, x_min, h, text, conf))
+
+    if has_all_boxes and parsed:
+        median_h = float(np.median(heights)) if heights else 1.0
+        parsed.sort(key=lambda item: item[0])
+        rows: list[list[tuple[float, float, float, str, float]]] = []
+        row_anchor_y = parsed[0][0]
+        current_row: list[tuple[float, float, float, str, float]] = []
+        for item in parsed:
+            if current_row and (item[0] - row_anchor_y) > 0.5 * median_h:
+                rows.append(current_row)
+                current_row = [item]
+                row_anchor_y = item[0]
+            else:
+                current_row.append(item)
+        if current_row:
+            rows.append(current_row)
+
+        ordered = []
+        for row in rows:
+            row.sort(key=lambda item: item[1])
+            ordered.extend(row)
+        text_items = [(item[3], item[4]) for item in ordered]
+    else:
+        text_items = [(str(hit[1]), float(hit[2])) for hit in ocr_hits]
+
+    combined_text = "".join(t for t, _ in text_items)
+    weights = [max(1, len(clean_plate_text(t)) or len(t.strip())) for t, _ in text_items]
+    total_w = float(sum(weights))
+    weighted_conf = (
+        sum(c * w for (_, c), w in zip(text_items, weights)) / total_w if total_w > 0 else 0.0
+    )
+    return combined_text, float(weighted_conf)
 
 
 def _clip_crop(img: np.ndarray, box: Sequence[float]) -> np.ndarray | None:
@@ -113,12 +180,13 @@ def recognize_plate(
         )
         chosen_box = [int(round(v)) for v in best_b]
     elif fallback_plate_model is not None:
-        preds = fallback_plate_model(vehicle_crop_bgr, conf=0.25, verbose=False)
+        with INFERENCE_LOCK:
+            preds = fallback_plate_model(vehicle_crop_bgr, conf=0.25, verbose=False)
         if preds and len(preds[0].boxes) > 0:
             xyxy = preds[0].boxes.xyxy.cpu().numpy()
             confs = preds[0].boxes.conf.cpu().numpy()
             best_idx = int(np.argmax(confs))
-            chosen_box = [int(round(v)) for v in xyxy[best_idx]]
+            chosen_box = [round(float(v)) for v in xyxy[best_idx]]
 
     if chosen_box is None:
         vh, vw = vehicle_crop_bgr.shape[:2]
@@ -136,22 +204,22 @@ def recognize_plate(
         }
 
     processed = preprocess_plate_crop(plate_crop)
-    raw_text, raw_conf = "", 0.0
+    plate_text, ocr_conf = "Not Recognized", 0.0
 
     api_res = _call_plate_recognizer_api(processed, api_key)
     if api_res is not None:
-        raw_text, raw_conf = api_res
-    elif ocr_reader is not None:
-        try:
-            ocr_hits = ocr_reader.readtext(processed, allowlist=_PLATE_ALLOWLIST)
-        except TypeError:
-            ocr_hits = ocr_reader.readtext(processed)
-        if ocr_hits:
-            best_text = "".join(hit[1] for hit in ocr_hits)
-            best_conf = float(np.mean([float(hit[2]) for hit in ocr_hits]))
-            raw_text, raw_conf = best_text, best_conf
+        plate_text, ocr_conf = validate_plate_text(api_res[0], api_res[1])
 
-    plate_text, ocr_conf = validate_plate_text(raw_text, raw_conf)
+    if plate_text == "Not Recognized" and ocr_reader is not None:
+        with INFERENCE_LOCK:
+            try:
+                ocr_hits = ocr_reader.readtext(processed, allowlist=_PLATE_ALLOWLIST)
+            except TypeError:
+                ocr_hits = ocr_reader.readtext(processed)
+        if ocr_hits:
+            raw_text, raw_conf = _sort_and_aggregate_ocr_hits(ocr_hits)
+            plate_text, ocr_conf = validate_plate_text(raw_text, raw_conf)
+
     latency_ms = (time.perf_counter() - t0) * 1000.0
     return {
         "plate_text": plate_text,

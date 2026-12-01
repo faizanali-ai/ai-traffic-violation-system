@@ -3,6 +3,7 @@
 import logging
 import subprocess
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -176,6 +177,33 @@ def transcode_to_h264(raw_mp4_path: Path, out_mp4_path: Path) -> bool:
     return out_mp4_path.is_file()
 
 
+def _encode_evidence_clip(
+    frames: list[np.ndarray],
+    raw_clip: Path,
+    final_clip: Path,
+    fps: float,
+) -> str | None:
+    ch, cw = frames[0].shape[:2]
+    writer = cv2.VideoWriter(
+        str(raw_clip),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        max(1.0, float(fps)),
+        (cw, ch),
+    )
+    for frm in frames:
+        if frm.shape[:2] != (ch, cw):
+            frm = cv2.resize(frm, (cw, ch))
+        writer.write(frm)
+    writer.release()
+    if transcode_to_h264(raw_clip, final_clip):
+        raw_clip.unlink(missing_ok=True)
+        return str(final_clip)
+    if raw_clip.is_file():
+        raw_clip.replace(final_clip)
+        return str(final_clip)
+    return None
+
+
 def save_evidence_artifacts(
     *,
     event_id: str,
@@ -188,6 +216,7 @@ def save_evidence_artifacts(
     violation_label: str,
     rolling_frames: Sequence[np.ndarray] = (),
     fps: float = 10.0,
+    clip_executor: ThreadPoolExecutor | None = None,
 ) -> dict[str, str | None]:
     """Save annotated JPG (with evidence banner), raw JPG, plate crop, and H.264 video clip."""
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
@@ -224,23 +253,12 @@ def save_evidence_artifacts(
     if len(rolling_frames) >= 2:
         raw_clip = CLIPS_DIR / f"{event_id}_raw.mp4"
         final_clip = CLIPS_DIR / f"{event_id}.mp4"
-        ch, cw = rolling_frames[0].shape[:2]
-        writer = cv2.VideoWriter(
-            str(raw_clip),
-            cv2.VideoWriter_fourcc(*"mp4v"),
-            max(1.0, float(fps)),
-            (cw, ch),
-        )
-        for frm in rolling_frames:
-            if frm.shape[:2] != (ch, cw):
-                frm = cv2.resize(frm, (cw, ch))
-            writer.write(frm)
-        writer.release()
-        if transcode_to_h264(raw_clip, final_clip):
-            raw_clip.unlink(missing_ok=True)
+        frames_copy = list(rolling_frames)
+        if clip_executor is not None:
+            clip_executor.submit(_encode_evidence_clip, frames_copy, raw_clip, final_clip, fps)
             clip_path_str = str(final_clip)
-        elif raw_clip.is_file():
-            clip_path_str = str(raw_clip)
+        else:
+            clip_path_str = _encode_evidence_clip(frames_copy, raw_clip, final_clip, fps)
 
     return {
         "image_path": str(image_path),

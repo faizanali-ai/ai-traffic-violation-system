@@ -1,13 +1,17 @@
 """SQLite WAL database engine, CRUD helpers, audit trail, retention, and export utilities."""
 
+import copy
+import hashlib
 import json
 import threading
+import weakref
 import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 from sqlalchemy import Engine, create_engine, delete, event, func, select
@@ -32,8 +36,10 @@ UNRECOGNIZED_PLATES = frozenset({"", "Not Recognized", "Unreadable"})
 
 _DEFAULT_ENGINE: Engine | None = None
 _ENGINE_LOCK = threading.Lock()
+_SESSION_FACTORIES: weakref.WeakKeyDictionary[Engine, sessionmaker] = weakref.WeakKeyDictionary()
 EVENT_ID_LOCK = threading.RLock()
 _EVENT_ID_LOCK = EVENT_ID_LOCK
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 PUBLIC_EXPORT_COLUMNS = [
     "event_id",
     "vehicle_id",
@@ -65,10 +71,42 @@ def _is_within_root(file_path: Path, allowed_root: Path) -> bool:
         return False
 
 
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula-injection payloads on CSV export."""
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.lstrip(" ")
+    if value[0] in _CSV_FORMULA_PREFIXES or (stripped and stripped[0] in _CSV_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
+def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of df with string cells neutralized against CSV formula injection."""
+    safe = df.copy()
+    for col in safe.columns:
+        if safe[col].dtype == object or pd.api.types.is_string_dtype(safe[col]):
+            safe[col] = safe[col].map(sanitize_csv_cell)
+    return safe
+
+
+def _compute_file_sha256(path_str: str | None) -> str | None:
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if not p.is_file():
+        return None
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def create_db_engine(db_url: str = DATABASE_URL) -> Engine:
     """Create a SQLAlchemy engine configured for SQLite WAL concurrency when applicable."""
     is_sqlite = db_url.startswith("sqlite")
-    connect_args = {"check_same_thread": False} if is_sqlite else {}
+    connect_args = {"check_same_thread": False, "timeout": 30} if is_sqlite else {}
     engine = create_engine(db_url, connect_args=connect_args, future=True)
     if is_sqlite:
 
@@ -77,6 +115,7 @@ def create_db_engine(db_url: str = DATABASE_URL) -> Engine:
             cursor = dbapi_conn.cursor()
             cursor.execute("PRAGMA journal_mode=WAL;")
             cursor.execute("PRAGMA synchronous=NORMAL;")
+            cursor.execute("PRAGMA busy_timeout=5000;")
             cursor.execute("PRAGMA foreign_keys=ON;")
             cursor.close()
 
@@ -92,22 +131,49 @@ def get_default_engine() -> Engine:
         return _DEFAULT_ENGINE
 
 
+def _ensure_sqlite_columns(conn, table: str, migrations: dict[str, str]) -> None:
+    cols = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()}
+    for col_name, ddl in migrations.items():
+        if col_name not in cols:
+            conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {col_name} {ddl}")
+
+
 def init_db(engine: Engine | None = None) -> None:
     target = engine or get_default_engine()
     Base.metadata.create_all(bind=target)
     if target.dialect.name == "sqlite":
         with target.begin() as conn:
-            cols = {
-                row[1] for row in conn.exec_driver_sql("PRAGMA table_info(violations)").fetchall()
-            }
-            if "source_hash" not in cols:
-                conn.exec_driver_sql("ALTER TABLE violations ADD COLUMN source_hash VARCHAR(64)")
+            _ensure_sqlite_columns(conn, "violations", {"source_hash": "VARCHAR(64)"})
+            _ensure_sqlite_columns(
+                conn,
+                "evidence",
+                {
+                    "image_sha256": "VARCHAR(64)",
+                    "raw_image_sha256": "VARCHAR(64)",
+                    "video_sha256": "VARCHAR(64)",
+                },
+            )
+            _ensure_sqlite_columns(
+                conn,
+                "verifications",
+                {"reviewer_name": "VARCHAR(128) DEFAULT 'Operator'"},
+            )
+
+
+def get_session_factory(engine: Engine | None = None) -> sessionmaker:
+    """Return a cached sessionmaker bound to the target SQLAlchemy engine."""
+    target = engine or get_default_engine()
+    with _ENGINE_LOCK:
+        factory = _SESSION_FACTORIES.get(target)
+        if factory is None:
+            factory = sessionmaker(bind=target, expire_on_commit=False)
+            _SESSION_FACTORIES[target] = factory
+        return factory
 
 
 @contextmanager
 def get_session(engine: Engine | None = None) -> Iterator[Session]:
-    target = engine or get_default_engine()
-    factory = sessionmaker(bind=target, expire_on_commit=False)
+    factory = get_session_factory(engine)
     session = factory()
     try:
         yield session
@@ -202,6 +268,9 @@ def create_violation_with_evidence(
     raw_image_path: str | None = None,
     video_path: str | None = None,
     number_plate_crop: str | None = None,
+    image_sha256: str | None = None,
+    raw_image_sha256: str | None = None,
+    video_sha256: str | None = None,
     rider_count: int | None = None,
     run_id: int | None = None,
     source_hash: str | None = None,
@@ -237,6 +306,9 @@ def create_violation_with_evidence(
         raw_image_path=raw_image_path,
         video_path=video_path,
         number_plate_crop=number_plate_crop,
+        image_sha256=image_sha256 or _compute_file_sha256(image_path),
+        raw_image_sha256=raw_image_sha256 or _compute_file_sha256(raw_image_path),
+        video_sha256=video_sha256 or _compute_file_sha256(video_path),
     )
     session.add(evidence)
     session.flush()
@@ -347,6 +419,9 @@ def get_violation_detail(session: Session, event_id: str) -> dict | None:
             "raw_image_path": v.evidence.raw_image_path,
             "video_path": v.evidence.video_path,
             "number_plate_crop": v.evidence.number_plate_crop,
+            "image_sha256": v.evidence.image_sha256,
+            "raw_image_sha256": v.evidence.raw_image_sha256,
+            "video_sha256": v.evidence.video_sha256,
         }
         if v.evidence
         else None,
@@ -354,6 +429,7 @@ def get_violation_detail(session: Session, event_id: str) -> dict | None:
             {
                 "verification_id": ver.verification_id,
                 "reviewer_status": ver.reviewer_status,
+                "reviewer_name": ver.reviewer_name,
                 "corrected_plate": ver.corrected_plate,
                 "reviewer_notes": ver.reviewer_notes,
                 "reviewed_at": ver.reviewed_at.strftime("%Y-%m-%d %H:%M:%S"),
@@ -369,6 +445,7 @@ def submit_verification(
     reviewer_status: str,
     reviewer_notes: str = "",
     corrected_plate: str | None = None,
+    reviewer_name: str = "Operator",
 ) -> Verification:
     if reviewer_status not in VALID_REVIEWER_STATUSES:
         raise ValueError(
@@ -390,6 +467,7 @@ def submit_verification(
     entry = Verification(
         event_id=event_id,
         reviewer_status=reviewer_status,
+        reviewer_name=(reviewer_name or "Operator").strip() or "Operator",
         corrected_plate=cleaned_plate,
         reviewer_notes=reviewer_notes.strip(),
     )
@@ -416,9 +494,10 @@ def get_dashboard_stats(session: Session) -> dict:
         )
         or 0
     )
-    unique_vehicles = (
-        session.scalar(select(func.count(func.distinct(Vehicle.vehicle_id)))) or 0
+    distinct_vehicle_pairs = (
+        select(Vehicle.source_video_id, Vehicle.vehicle_id).distinct().subquery()
     )
+    unique_vehicles = session.scalar(select(func.count()).select_from(distinct_vehicle_pairs)) or 0
 
     type_rows = session.execute(
         select(Violation.violation_type, func.count(Violation.event_id)).group_by(
@@ -532,9 +611,16 @@ def create_evidence_zip(
         raise ValueError(f"Violation '{event_id}' not found.")
 
     root = (allowed_root or DATA_DIR).resolve()
+    zip_detail = copy.deepcopy(detail)
+    ev_meta = zip_detail.get("evidence")
+    if isinstance(ev_meta, dict):
+        for key in ("image_path", "raw_image_path", "video_path", "number_plate_crop"):
+            if ev_meta.get(key):
+                ev_meta[key] = Path(ev_meta[key]).name
+
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("metadata.json", json.dumps(detail, indent=2))
+        zf.writestr("metadata.json", json.dumps(zip_detail, indent=2))
         ev = detail.get("evidence") or {}
         for key in ("image_path", "raw_image_path", "video_path", "number_plate_crop"):
             raw_path = ev.get(key)
@@ -579,22 +665,18 @@ def resolve_duplicate_violation(
     registration_number: str,
     allowed_root: Path | None = None,
 ) -> tuple[Violation | None, bool]:
-    """Ensure at most one violation exists per (source_hash, vehicle_id, violation_type) or recognized (plate, violation_type).
+    """Ensure at most one violation exists per (source_hash, vehicle_id, violation_type).
 
-    Keeps only the highest-accuracy detection and deletes any duplicates + their evidence files.
-    Returns ``(existing_best, should_insert_new)``.
+    Cross-day/cross-source repeat offenses with the same plate are preserved, and
+    human-reviewed records (verification_status != 'Pending Review') are never deleted
+    or overwritten. Returns ``(existing_best, should_insert_new)``.
     """
-    plate_norm = (registration_number or "").strip().upper()
-    has_plate = bool(plate_norm and plate_norm != "NOT RECOGNIZED")
-
-    if not source_hash and not has_plate:
+    if not source_hash:
         return None, True
 
     root = (allowed_root or DATA_DIR).resolve()
-    matches_by_id: dict[str, Violation] = {}
-
-    if source_hash:
-        by_source = session.scalars(
+    existing = list(
+        session.scalars(
             select(Violation)
             .options(joinedload(Violation.evidence))
             .where(
@@ -602,25 +684,22 @@ def resolve_duplicate_violation(
                 Violation.vehicle_id == vehicle_id,
                 Violation.violation_type == violation_type,
             )
-        ).unique().all()
-        for v in by_source:
-            matches_by_id[v.event_id] = v
-
-    if has_plate:
-        by_plate = session.scalars(
-            select(Violation)
-            .options(joinedload(Violation.evidence))
-            .where(
-                func.upper(Violation.registration_number) == plate_norm,
-                Violation.violation_type == violation_type,
-            )
-        ).unique().all()
-        for v in by_plate:
-            matches_by_id[v.event_id] = v
-
-    existing = list(matches_by_id.values())
+        )
+        .unique()
+        .all()
+    )
     if not existing:
         return None, True
+
+    reviewed = [v for v in existing if v.verification_status != "Pending Review"]
+    if reviewed:
+        reviewed.sort(
+            key=lambda v: _violation_accuracy_score(
+                v.confidence_score, v.registration_number, v.ocr_confidence
+            ),
+            reverse=True,
+        )
+        return reviewed[0], False
 
     existing.sort(
         key=lambda v: _violation_accuracy_score(
@@ -644,6 +723,21 @@ def resolve_duplicate_violation(
         _delete_violation_obj(session, dup, root)
     session.flush()
     return best, False
+
+
+def mark_interrupted_runs(session: Session) -> int:
+    """Mark orphaned ProcessingRun(status='running') rows as 'interrupted' on startup."""
+    orphans = session.scalars(
+        select(ProcessingRun).where(ProcessingRun.status == "running")
+    ).all()
+    now = utcnow_naive()
+    for run in orphans:
+        run.status = "interrupted"
+        run.finished_at = now
+        if not run.error_message:
+            run.error_message = "Run interrupted before completion (process restart)."
+    session.flush()
+    return len(orphans)
 
 
 def delete_violation(
