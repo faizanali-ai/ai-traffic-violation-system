@@ -32,3 +32,6 @@ runs/
 .vscode/
 .idea/
 .~lock.*
+
+# Local Knowledge Graph Cache
+graphify-out/
