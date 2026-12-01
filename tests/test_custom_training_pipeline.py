@@ -1,5 +1,6 @@
 """Tests for Phase 2 custom training scripts and ready-to-swap 4-class + ONNX OCR backends."""
 
+import ast
 import csv
 import json
 from pathlib import Path
@@ -528,3 +529,39 @@ def test_aliases_min_edge_and_plate_only_motorcycle_exclusion(tmp_path: Path):
     assert "class_balance_ratio" in report
     # Driver class (id 3 in source) must have been dropped as unmapped, not forced to no_helmet/moto
     assert report["dropped_unmapped_classes"] == 4
+
+
+def test_colab_notebooks_mount_drive_and_persist_outputs():
+    repo_root = Path(__file__).resolve().parents[1]
+    specs = [
+        (
+            repo_root / "notebooks" / "train_custom_yolo26s.ipynb",
+            "custom_dataset.zip",
+            ("custom_violation_yolo26s.pt", "custom_violation_yolo26s.onnx"),
+        ),
+        (
+            repo_root / "notebooks" / "train_custom_plate_ocr.ipynb",
+            "indian_plates_ocr.zip",
+            ("custom_indian_plate_ocr.onnx", "plate_config.yaml"),
+        ),
+    ]
+
+    for nb_path, zip_name, expected_outputs in specs:
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        assert nb.get("nbformat") == 4
+        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+        assert code_cells
+
+        combined_code = "\n".join("".join(c["source"]) for c in code_cells)
+        assert 'drive.mount("/content/drive"' in combined_code
+        assert "/content/drive/MyDrive/traffic_training" in combined_code
+        assert zip_name in combined_code
+        assert "outputs" in combined_code
+        assert "files.upload()" not in combined_code
+        for artifact in expected_outputs:
+            assert artifact in combined_code
+
+        # Strip Colab shell magic lines (!...) and confirm every Python cell parses cleanly
+        for cell in code_cells:
+            py_lines = [line for line in cell["source"] if not line.lstrip().startswith("!")]
+            ast.parse("".join(py_lines))
