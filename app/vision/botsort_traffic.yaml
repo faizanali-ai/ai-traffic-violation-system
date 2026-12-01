@@ -1,0 +1,19 @@
+# Tuned BoT-SORT tracker configuration for traffic CCTV & street footage.
+# Adds sparseOptFlow global motion compensation and longer track buffer to minimize ID switches.
+
+tracker_type: botsort
+track_high_thresh: 0.30
+track_low_thresh: 0.10
+new_track_thresh: 0.35
+track_buffer: 45
+match_thresh: 0.80
+fuse_score: True
+
+# Global motion compensation for camera vibration / slight panning
+gmc_method: sparseOptFlow
+
+# Proximity / appearance thresholds
+proximity_thresh: 0.50
+appearance_thresh: 0.80
+with_reid: False
+model: auto
