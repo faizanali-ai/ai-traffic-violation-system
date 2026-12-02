@@ -565,3 +565,30 @@ def test_colab_notebooks_mount_drive_and_persist_outputs():
         for cell in code_cells:
             py_lines = [line for line in cell["source"] if not line.lstrip().startswith("!")]
             ast.parse("".join(py_lines))
+
+    ocr_nb = json.loads((repo_root / "notebooks" / "train_custom_plate_ocr.ipynb").read_text(encoding="utf-8"))
+    ocr_code = "\n".join("".join(c["source"]) for c in ocr_nb["cells"] if c.get("cell_type") == "code")
+    for required in (
+        "load_model_config_from_yaml",
+        "fast_plate_ocr.train.model.model_schema",
+        "rescaling",
+        "tokenizer",
+        "Conv2D",
+        "BatchNormalization",
+        "Activation",
+        "MaxPooling2D",
+        "patch_size",
+        "positional_emb",
+        "transformer_encoder",
+        "stochastic_depth",
+        "--mixed-precision-policy",
+        "mixed_float16",
+        '"120"',
+        "runs_ocr",
+        "stage1_scratch",
+        "stage2_real_ft",
+        "best.keras",
+    ):
+        assert required in ocr_code, f"Missing {required!r} in train_custom_plate_ocr.ipynb"
+    assert "tokenizer_params" not in ocr_code
+    assert "transformer_params" not in ocr_code
