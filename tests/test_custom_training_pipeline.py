@@ -227,7 +227,9 @@ def test_generate_indian_plates_produces_1line_2line_csv_and_merges_real(tmp_pat
         rp = real_dir / f"real_{idx:02d}.jpg"
         _make_dummy_jpg(rp, w=120, h=40, seed=900 + idx)
         csv_lines.append(f"{rp},mh-12 ab {1000 + idx}")
-    # Tiny/blurry/invalid real crops that must be filtered out
+    # Tiny/blurry/short/invalid real crops that must be filtered out
+    _make_dummy_jpg(real_dir / "too_short.jpg", w=120, h=40, seed=949)
+    csv_lines.append(f"{real_dir / 'too_short.jpg'},AB12")
     _make_dummy_jpg(real_dir / "too_small.jpg", w=20, h=10, seed=950)
     csv_lines.append(f"{real_dir / 'too_small.jpg'},MH12AB9999")
     blur_plate = np.full((40, 120, 3), 128, dtype=np.uint8)
@@ -252,6 +254,40 @@ def test_generate_indian_plates_produces_1line_2line_csv_and_merges_real(tmp_pat
             encoding="utf-8",
         )
 
+    # Also test SQLite DB verified-plate extraction
+    from app.db.database import (
+        create_db_engine,
+        create_violation_with_evidence,
+        get_session,
+        init_db,
+        submit_verification,
+    )
+
+    db_path = tmp_path / "plates_test.db"
+    db_engine = create_db_engine(f"sqlite:///{db_path}")
+    init_db(db_engine)
+    db_crop = real_dir / "db_verified_plate.jpg"
+    _make_dummy_jpg(db_crop, w=130, h=45, seed=975)
+    with get_session(db_engine) as s:
+        v = create_violation_with_evidence(
+            s,
+            vehicle_id="BIKE_DB1",
+            vehicle_type="Motorcycle",
+            violation_type="No Helmet",
+            registration_number="Not Recognized",
+            ocr_confidence=0.0,
+            confidence_score=0.9,
+            camera_id="CAM_01",
+            image_path="",
+            number_plate_crop=str(db_crop),
+        )
+        submit_verification(
+            s,
+            event_id=v.event_id,
+            reviewer_status="Approved",
+            corrected_plate="KA01XY9876",
+        )
+
     out_dir = tmp_path / "plates_out"
     summary = generate_indian_plates_dataset(
         output_dir=out_dir,
@@ -259,11 +295,12 @@ def test_generate_indian_plates_produces_1line_2line_csv_and_merges_real(tmp_pat
         two_line_ratio=0.5,
         real_csv=real_csv,
         real_voc_dirs=[real_voc],
+        sqlite_db=db_path,
         real_upsample=3,
         seed=7,
     )
     assert summary["synthetic_count"] == 12
-    assert summary["real_count"] == 15
+    assert summary["real_count"] == 16
     assert summary["real_dropped_small"] >= 1
     assert summary["real_dropped_blur"] >= 1
     assert summary["real_dropped_invalid_text"] >= 1
@@ -589,6 +626,9 @@ def test_colab_notebooks_mount_drive_and_persist_outputs():
         "--save-dir",
         "Erfc",
         "Erf",
+        "stage2_mix_annotations.csv",
+        "0.0003",
+        "real_exact",
     ):
         assert required in ocr_code, f"Missing {required!r} in train_custom_plate_ocr.ipynb"
     assert "tokenizer_params" not in ocr_code

@@ -8,6 +8,7 @@ import json
 import random
 import re
 import shutil
+import sqlite3
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -28,8 +29,11 @@ _PLATE_ALNUM_RE = re.compile(r"[^A-Z0-9]")
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Bold.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
 )
 
 
@@ -39,19 +43,21 @@ def _clean_plate(text: str) -> str:
 
 def _is_valid_indian_plate_text(text: str) -> bool:
     return (
-        4 <= len(text) <= 10
+        7 <= len(text) <= 10
         and any(ch.isalpha() for ch in text)
         and any(ch.isdigit() for ch in text)
     )
 
 
-def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    for path in _FONT_CANDIDATES:
-        if Path(path).is_file():
-            try:
-                return ImageFont.truetype(path, size=size)
-            except OSError:
-                continue
+def _load_font(size: int, rng: random.Random | None = None) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    available = [p for p in _FONT_CANDIDATES if Path(p).is_file()]
+    if rng is not None and available:
+        rng.shuffle(available)
+    for path in available:
+        try:
+            return ImageFont.truetype(path, size=size)
+        except OSError:
+            continue
     return ImageFont.load_default()
 
 
@@ -65,9 +71,15 @@ def _sample_indian_plate_parts(rng: random.Random) -> tuple[str, str]:
 
 
 def _render_base_plate(
-    line1: str, line2: str, *, two_line: bool, commercial: bool, rng: random.Random
+    line1: str, line2: str, *, two_line: bool, plate_style: str, rng: random.Random
 ) -> np.ndarray:
-    bg_rgb = (242, 198, 38) if commercial else (242, 244, 247)
+    if plate_style == "commercial":
+        bg_rgb, fg_rgb = (242, 198, 38), (18, 20, 24)
+    elif plate_style == "ev":
+        bg_rgb, fg_rgb = (30, 128, 62), (244, 246, 248)
+    else:
+        bg_rgb, fg_rgb = (242, 244, 247), (18, 20, 24)
+
     w, h = (180, 96) if two_line else (280, 66)
     img = Image.new("RGB", (w, h), bg_rgb)
     draw = ImageDraw.Draw(img)
@@ -78,12 +90,14 @@ def _render_base_plate(
     draw.ellipse([w - 16, 8, w - 11, 13], fill=(95, 100, 110))
 
     if two_line:
-        font = _load_font(rng.randint(30, 35))
-        draw.text((34, 8), line1, fill=(18, 20, 24), font=font)
-        draw.text((30, 48), line2, fill=(18, 20, 24), font=font)
+        font = _load_font(rng.randint(29, 35), rng)
+        y_off = rng.randint(-2, 3)
+        draw.text((34 + rng.randint(-2, 3), 8 + y_off), line1, fill=fg_rgb, font=font)
+        draw.text((30 + rng.randint(-2, 3), 48 + y_off), line2, fill=fg_rgb, font=font)
     else:
-        font = _load_font(rng.randint(32, 38))
-        draw.text((30, 14), f"{line1} {line2}", fill=(18, 20, 24), font=font)
+        font = _load_font(rng.randint(31, 38), rng)
+        sep = rng.choice((" ", "  ", ""))
+        draw.text((28 + rng.randint(-2, 4), 13 + rng.randint(-2, 3)), f"{line1}{sep}{line2}", fill=fg_rgb, font=font)
 
     return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
 
@@ -92,8 +106,19 @@ def _apply_plate_degradations(
     img_bgr: np.ndarray, rng: random.Random, np_rng: np.random.Generator
 ) -> np.ndarray:
     h, w = img_bgr.shape[:2]
-    dx = w * 0.05
-    dy = h * 0.08
+
+    # Crop-box jitter simulating YOLO bbox crop offset
+    if rng.random() < 0.65:
+        jx1 = rng.randint(0, max(1, int(w * 0.04)))
+        jy1 = rng.randint(0, max(1, int(h * 0.05)))
+        jx2 = w - rng.randint(0, max(1, int(w * 0.04)))
+        jy2 = h - rng.randint(0, max(1, int(h * 0.05)))
+        if jx2 > jx1 + 20 and jy2 > jy1 + 12:
+            img_bgr = img_bgr[jy1:jy2, jx1:jx2]
+            h, w = img_bgr.shape[:2]
+
+    dx = w * 0.08
+    dy = h * 0.11
     src_pts = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
     dst_pts = np.float32(
         [
@@ -106,35 +131,98 @@ def _apply_plate_degradations(
     mat = cv2.getPerspectiveTransform(src_pts, dst_pts)
     warped = cv2.warpPerspective(img_bgr, mat, (w, h), borderMode=cv2.BORDER_REPLICATE)
 
-    if rng.random() < 0.55:
-        k = rng.choice((3, 5))
+    # Directional motion blur at random CCTV angle
+    if rng.random() < 0.60:
+        k = rng.choice((3, 5, 7))
         kernel = np.zeros((k, k), dtype=np.float32)
-        if rng.random() < 0.5:
-            kernel[k // 2, :] = 1.0 / k
-        else:
-            np.fill_diagonal(kernel, 1.0 / k)
+        kernel[k // 2, :] = 1.0
+        angle = rng.uniform(0.0, 180.0)
+        rot = cv2.getRotationMatrix2D((k / 2.0 - 0.5, k / 2.0 - 0.5), angle, 1.0)
+        kernel = cv2.warpAffine(kernel, rot, (k, k))
+        ksum = float(kernel.sum())
+        if ksum > 0:
+            kernel /= ksum
         warped = cv2.filter2D(warped, -1, kernel)
 
-    if rng.random() < 0.40:
+    if rng.random() < 0.45:
         overlay = warped.copy()
-        gx = rng.randint(20, max(25, w - 20))
-        cv2.circle(overlay, (gx, rng.randint(5, h - 5)), rng.randint(14, 34), (255, 255, 255), -1)
-        alpha = rng.uniform(0.12, 0.32)
+        gx = rng.randint(15, max(20, w - 15))
+        cv2.circle(overlay, (gx, rng.randint(5, max(6, h - 5))), rng.randint(14, 36), (255, 255, 255), -1)
+        alpha = rng.uniform(0.12, 0.35)
         warped = cv2.addWeighted(overlay, alpha, warped, 1.0 - alpha, 0)
 
-    brightness = rng.uniform(0.55, 1.15)
-    warped = np.clip(warped.astype(np.float32) * brightness, 0, 255)
-    noise_std = rng.uniform(2.0, 12.0)
+    contrast = rng.uniform(0.75, 1.20)
+    brightness = rng.uniform(-24.0, 18.0)
+    warped = np.clip(warped.astype(np.float32) * contrast + brightness, 0, 255)
+    noise_std = rng.uniform(2.0, 13.0)
     noise = np_rng.normal(0.0, noise_std, size=warped.shape).astype(np.float32)
     noisy = np.clip(warped + noise, 0, 255).astype(np.uint8)
 
-    resized = cv2.resize(noisy, (140, 70), interpolation=cv2.INTER_AREA)
-    ok, enc = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, rng.randint(60, 92)])
+    interp = cv2.INTER_LANCZOS4 if (w < 140 or h < 70) else cv2.INTER_AREA
+    resized = cv2.resize(noisy, (140, 70), interpolation=interp)
+    ok, enc = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, rng.randint(45, 90)])
     if ok:
         decoded = cv2.imdecode(enc, cv2.IMREAD_COLOR)
         if decoded is not None:
             return decoded
     return resized
+
+
+def _augment_real_plate_crop(
+    crop_bgr: np.ndarray, rng: random.Random, np_rng: np.random.Generator
+) -> np.ndarray:
+    """Mild photometric/geometric jitter for train-only real plate upsampling (never flips)."""
+    h, w = crop_bgr.shape[:2]
+    dx = w * 0.04
+    dy = h * 0.06
+    src_pts = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    dst_pts = np.float32(
+        [
+            [rng.uniform(0, dx), rng.uniform(0, dy)],
+            [w - rng.uniform(0, dx), rng.uniform(0, dy)],
+            [w - rng.uniform(0, dx), h - rng.uniform(0, dy)],
+            [rng.uniform(0, dx), h - rng.uniform(0, dy)],
+        ]
+    )
+    warped = cv2.warpPerspective(
+        crop_bgr, cv2.getPerspectiveTransform(src_pts, dst_pts), (w, h), borderMode=cv2.BORDER_REPLICATE
+    )
+    contrast = rng.uniform(0.85, 1.15)
+    brightness = rng.uniform(-14.0, 14.0)
+    warped = np.clip(warped.astype(np.float32) * contrast + brightness, 0, 255)
+    noise = np_rng.normal(0.0, rng.uniform(1.0, 6.0), size=warped.shape).astype(np.float32)
+    out = np.clip(warped + noise, 0, 255).astype(np.uint8)
+    interp = cv2.INTER_LANCZOS4 if (w < 140 or h < 70) else cv2.INTER_AREA
+    return cv2.resize(out, (140, 70), interpolation=interp)
+
+
+def _extract_verified_db_plates(db_path: Path) -> list[tuple[Path, str]]:
+    """Harvest human-verified plate crops from SQLite violations + evidence tables."""
+    if not db_path.is_file():
+        return []
+    items: list[tuple[Path, str]] = []
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            """
+            SELECT e.number_plate_crop, v.registration_number
+            FROM violations v
+            JOIN evidence e ON e.event_id = v.event_id
+            WHERE v.verification_status IN ('Approved', 'Corrected')
+              AND v.registration_number IS NOT NULL
+              AND v.registration_number != 'Not Recognized'
+              AND e.number_plate_crop IS NOT NULL
+            """
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    finally:
+        conn.close()
+    for crop_path, plate_txt in rows:
+        p = Path(str(crop_path))
+        if p.is_file():
+            items.append((p, str(plate_txt)))
+    return items
 
 
 def _find_voc_image(xml_path: Path, filename_text: str | None) -> Path | None:
@@ -195,6 +283,7 @@ def generate_indian_plates_dataset(
     real_csv: Path | None = None,
     real_dir: Path | None = None,
     real_voc_dirs: list[Path] | None = None,
+    sqlite_db: Path | None = None,
     real_upsample: int = 1,
     seed: int = 42,
 ) -> dict:
@@ -216,8 +305,8 @@ def generate_indian_plates_dataset(
         line1, line2 = _sample_indian_plate_parts(rng)
         plate_text = f"{line1}{line2}"
         two_line = rng.random() < two_line_ratio
-        commercial = rng.random() < 0.25
-        base = _render_base_plate(line1, line2, two_line=two_line, commercial=commercial, rng=rng)
+        plate_style = rng.choices(("private", "commercial", "ev"), weights=(0.68, 0.24, 0.08))[0]
+        base = _render_base_plate(line1, line2, two_line=two_line, plate_style=plate_style, rng=rng)
         final_img = _apply_plate_degradations(base, rng, np_rng)
         rel_path = f"images/syn_{idx:06d}.jpg"
         cv2.imwrite(str(out / rel_path), final_img)
@@ -294,7 +383,26 @@ def generate_indian_plates_dataset(
                     c_img, c_txt, dh = filtered
                     real_items.append((c_img, c_txt, dh, f"voc:{img_path.stem}"))
 
+    if sqlite_db:
+        for db_img_p, db_plate_txt in _extract_verified_db_plates(Path(sqlite_db)):
+            crop = cv2.imread(str(db_img_p))
+            filtered = _filter_real_plate_crop(crop, db_plate_txt, real_stats, deduper)
+            if filtered is not None:
+                c_img, c_txt, dh = filtered
+                real_items.append((c_img, c_txt, dh, f"db:{db_img_p.stem}"))
+
     # Split real crops 80/10/10 deterministically by dHash/source BEFORE train-only upsampling
+    seen_stems: set[str] = set()
+    deduped_real_items: list[tuple[np.ndarray, str, int, str]] = []
+    for item in real_items:
+        stem_key = item[3].split(":", 1)[-1]
+        if stem_key in seen_stems:
+            real_stats["real_dropped_dup_dhash"] += 1
+            continue
+        seen_stems.add(stem_key)
+        deduped_real_items.append(item)
+    real_items = deduped_real_items
+
     real_items.sort(key=lambda item: (item[2], item[3]))
     rng.shuffle(real_items)
     rn = len(real_items)
@@ -313,12 +421,15 @@ def generate_indian_plates_dataset(
         ("test", real_test_items, 1),
     ):
         for crop_bgr, txt, _, _ in subset:
-            resized = cv2.resize(crop_bgr, (140, 70), interpolation=cv2.INTER_CUBIC)
+            ch, cw = crop_bgr.shape[:2]
+            interp = cv2.INTER_LANCZOS4 if (cw < 140 or ch < 70) else cv2.INTER_AREA
+            resized = cv2.resize(crop_bgr, (140, 70), interpolation=interp)
             r_idx = real_cnt
             real_cnt += 1
             for rep in range(reps):
+                out_img = resized if rep == 0 else _augment_real_plate_crop(crop_bgr, rng, np_rng)
                 rel_path = f"images/real_{r_idx:05d}_{rep}.jpg"
-                cv2.imwrite(str(out / rel_path), resized)
+                cv2.imwrite(str(out / rel_path), out_img)
                 rec = (rel_path, txt, True)
                 real_split_records[split_name].append(rec)
                 real_records.append(rec)
@@ -402,7 +513,13 @@ def main() -> None:
         type=Path,
         help="One or more Pascal VOC dirs where XML <name>/<plate> holds plate text and <bndbox> crops it",
     )
-    parser.add_argument("--real-upsample", type=int, default=3, help="Train-only upsample factor for real crops")
+    parser.add_argument(
+        "--sqlite-db",
+        type=Path,
+        default=Path("data/traffic_violations.db"),
+        help="Optional SQLite DB to harvest human-verified plate crops",
+    )
+    parser.add_argument("--real-upsample", type=int, default=4, help="Train-only upsample factor for real crops")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -413,6 +530,7 @@ def main() -> None:
         real_csv=args.real_csv,
         real_dir=args.real_dir,
         real_voc_dirs=args.real_voc_dir,
+        sqlite_db=args.sqlite_db,
         real_upsample=args.real_upsample,
         seed=args.seed,
     )
