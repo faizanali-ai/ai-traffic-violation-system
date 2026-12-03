@@ -81,6 +81,7 @@ def test_synthetic_video_and_process_video(tmp_path: Path, monkeypatch):
 
 
 def test_job_manager_background_and_cancel(tmp_path: Path, monkeypatch):
+    _require_staged_models()
     import app.vision.processor as proc_mod
 
     monkeypatch.setattr(proc_mod, "VIDEOS_DIR", tmp_path / "videos")
