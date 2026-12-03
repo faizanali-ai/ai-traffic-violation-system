@@ -378,9 +378,9 @@ def render_photo_tab(
             split_options = ["test", "valid", "train"]
             split_labels = {
                 "active_violations": "Verified Active Violations (Curated)",
-                "test": "Test Set (42 real photos)",
-                "valid": "Validation Set (64 real photos)",
-                "train": "Training Set (681 real photos)",
+                "test": "Custom Test Split",
+                "valid": "Custom Validation Split",
+                "train": "Custom Train Split",
             }
             if active_viol_dir.is_dir() and any(active_viol_dir.glob("*.jpg")):
                 split_options.insert(0, "active_violations")

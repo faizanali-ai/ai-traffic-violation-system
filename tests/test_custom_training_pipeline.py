@@ -615,3 +615,18 @@ def test_phase_b_legacy_models_and_easyocr_removed():
 
     reader = ml.get_ocr_reader()
     assert isinstance(reader, ml.CustomPlateOCRReader)
+
+
+def test_config_defaults_step3():
+    import app.config as cfg
+
+    assert not hasattr(cfg, "TRAIN2_METRICS_DIR")
+    assert cfg.DATASET_DIR == cfg.DATA_DIR / "custom_dataset"
+    assert cfg.BENCHMARK_TEST_DIR == cfg.DATA_DIR / "custom_dataset" / "test"
+    assert cfg.CONFIDENCE_THRESHOLD == 0.35
+    assert cfg.CUSTOM_VIOLATION_MODEL_PATH == cfg.MODELS_DIR / "custom_violation_yolo26s.onnx"
+    assert cfg.TARGET_ANALYSIS_FPS == 10.0
+    assert cfg.MAX_FRAME_EDGE == 1280
+    assert cfg.RETENTION_DAYS == 30
+    assert cfg.CAMERA_ID == "CAM_01"
+    assert cfg.CAMERA_LOCATION == "Main_Junction"
