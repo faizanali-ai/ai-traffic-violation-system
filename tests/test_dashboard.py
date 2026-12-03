@@ -596,3 +596,124 @@ def test_automated_photo_and_video_scan_helpers():
     assert vm.should_auto_run_signature(state, "auto_photo_sig", sig_a) is True
     assert vm.should_auto_run_signature(state, "auto_photo_sig", sig_a) is False
     assert vm.should_auto_run_signature(state, "auto_photo_sig", sig_b) is True
+
+
+def test_eval_tab_auto_retention_and_custom_benchmark(tmp_path: Path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    import app.dashboard.views_forensics as vf
+    from app.db.database import (
+        create_db_engine,
+        create_violation_with_evidence,
+        get_session,
+        init_db,
+        upsert_camera,
+    )
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'eval_auto.db'}")
+    init_db(engine)
+    old_ts = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=45)
+    with get_session(engine) as s:
+        upsert_camera(s, "CAM_01", "CAM_01", "Gate")
+        create_violation_with_evidence(
+            s,
+            camera_id="CAM_01",
+            vehicle_id="BIKE_OLD",
+            vehicle_type="Motorcycle",
+            violation_type="No Helmet",
+            registration_number="MH12OLD1",
+            ocr_confidence=0.9,
+            rider_count=1,
+            confidence_score=0.9,
+            image_path="",
+            timestamp=old_ts,
+        )
+        create_violation_with_evidence(
+            s,
+            camera_id="CAM_01",
+            vehicle_id="BIKE_NEW",
+            vehicle_type="Motorcycle",
+            violation_type="No Helmet",
+            registration_number="MH12NEW1",
+            ocr_confidence=0.9,
+            rider_count=1,
+            confidence_score=0.9,
+            image_path="",
+        )
+
+    state: dict = {}
+    purged_1 = vf.run_auto_retention_purge_once(engine, state, retention_days=30)
+    assert purged_1 == 1
+    assert state["auto_retention_last_purged"] == 1
+    # Second call in same session is a no-op
+    assert vf.run_auto_retention_purge_once(engine, state, retention_days=30) is None
+
+    rendered_text: list[str] = []
+    expanders: list[str] = []
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def markdown(self, msg, *_a, **_kw):
+            rendered_text.append(str(msg))
+
+        def caption(self, msg, *_a, **_kw):
+            rendered_text.append(str(msg))
+
+        def info(self, msg, *_a, **_kw):
+            rendered_text.append(str(msg))
+
+        def dataframe(self, *_a, **_kw):
+            pass
+
+        def download_button(self, *_a, **_kw):
+            pass
+
+        def selectbox(self, *_a, **kwargs):
+            opts = kwargs.get("options") or ["test"]
+            return opts[0]
+
+        def button(self, *_a, **_kw):
+            return False
+
+        def number_input(self, *_a, **kwargs):
+            return kwargs.get("value", 30)
+
+        def checkbox(self, *_a, **_kwargs):
+            return False
+
+        def columns(self, spec):
+            n = len(spec) if isinstance(spec, (list, tuple)) else int(spec)
+            return [_Ctx() for _ in range(n)]
+
+    class _FakeSt(_Ctx):
+        session_state = state
+
+        def expander(self, label, **_kw):
+            expanders.append(label)
+            return _Ctx()
+
+    monkeypatch.setattr(vf, "st", _FakeSt())
+    import app.dashboard.theme as theme_mod
+
+    monkeypatch.setattr(theme_mod, "st", vf.st)
+
+    vf.render_evaluation_tab(
+        engine,
+        lambda *_a: "# report",
+        lambda *_a, **_kw: 0,
+        lambda *_a: False,
+        lambda: None,
+        videos_dir=tmp_path,
+    )
+
+    joined = "\n".join(rendered_text)
+    assert "Advanced Maintenance" in expanders
+    assert "custom_violation_yolo26s" in joined or "0.7764" in joined
+    assert "custom_indian_plate_ocr" in joined or "42.66%" in joined
+    assert "VTPAI03" not in joined
+    assert "0.930" not in joined

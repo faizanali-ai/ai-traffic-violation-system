@@ -14,7 +14,7 @@ if str(_ROOT) not in sys.path:
 
 import streamlit as st
 
-from app.config import VIDEOS_DIR
+from app.config import RETENTION_DAYS, VIDEOS_DIR
 from app.dashboard.theme import (
     inject_civic_theme,
 )
@@ -26,6 +26,7 @@ from app.dashboard.views_forensics import (
     render_evidence_tab,
     render_records_tab,
     render_verification_tab,
+    run_auto_retention_purge_once,
 )
 from app.dashboard.views_monitor import (
     render_overview_tab,
@@ -273,6 +274,9 @@ _NAV_ITEMS = [
 
 
 def main() -> None:
+    run_auto_retention_purge_once(
+        ENGINE, st.session_state, RETENTION_DAYS, _cached_evidence_zip.clear
+    )
     with get_session(ENGINE) as s:
         pending_count = int(get_dashboard_stats(s)["pending_verification"])
     is_live_job = JOB_MANAGER.is_running()

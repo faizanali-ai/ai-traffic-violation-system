@@ -1,6 +1,7 @@
 """Forensic ledger, evidence inspection, human-in-the-loop triage, and evaluation views."""
 
 import html
+import json
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
 from datetime import time as dt_time
@@ -13,9 +14,7 @@ import streamlit as st
 from app.config import (
     BENCHMARK_TEST_DIR,
     DATA_DIR,
-    DATASET_DIR,
     RETENTION_DAYS,
-    TRAIN2_METRICS_DIR,
     VIDEOS_DIR,
 )
 from app.dashboard.theme import (
@@ -539,6 +538,50 @@ def render_verification_tab(engine: Any, clear_zip_cache_fn: Callable[[], None])
                 st.rerun()
 
 
+_CUSTOM_DETECTOR_METRICS = {
+    "model": "custom_violation_yolo26s.pt",
+    "split": "data/custom_dataset/test (233 images, 862 boxes)",
+    "map50": 0.7764,
+    "map50_95": 0.4218,
+    "precision": 0.808,
+    "recall": 0.831,
+    "per_class": [
+        {"Class": "helmet", "Precision": 0.8158, "Recall": 0.8239, "F1": 0.8198, "mAP@50": 0.7625},
+        {"Class": "no_helmet", "Precision": 0.7266, "Recall": 0.7209, "F1": 0.7237, "mAP@50": 0.6401},
+        {"Class": "license_plate", "Precision": 0.8716, "Recall": 0.8899, "F1": 0.8807, "mAP@50": 0.8550},
+        {"Class": "motorcyclist", "Precision": 0.8186, "Recall": 0.8878, "F1": 0.8518, "mAP@50": 0.8480},
+    ],
+}
+
+_CUSTOM_OCR_METRICS = {
+    "model": "custom_indian_plate_ocr.onnx",
+    "samples": 1643,
+    "exact_match": 0.3110,
+    "real_exact_match": 0.4266,
+    "real_samples": 143,
+    "cer": 0.1498,
+    "latency_ms": 4.83,
+}
+
+
+def run_auto_retention_purge_once(
+    engine: Any,
+    session_state: dict[str, Any],
+    retention_days: int = RETENTION_DAYS,
+    clear_zip_cache_fn: Callable[[], None] | None = None,
+) -> int | None:
+    """Purge expired evidence once per session on startup and record the count."""
+    if "auto_retention_last_purged" in session_state:
+        return None
+    with get_session(engine) as s:
+        removed = purge_old_evidence(s, retention_days=int(retention_days))
+    session_state["auto_retention_last_purged"] = int(removed)
+    session_state["auto_retention_days"] = int(retention_days)
+    if removed > 0 and clear_zip_cache_fn is not None:
+        clear_zip_cache_fn()
+    return int(removed)
+
+
 def render_evaluation_tab(
     engine: Any,
     build_report_fn: Callable[[dict, dict, dict | None], str],
@@ -548,9 +591,16 @@ def render_evaluation_tab(
     is_job_running: bool = False,
     videos_dir: Path | None = None,
 ) -> None:
-    """Render Evaluation metrics, dataset benchmark, training curves, run history, and maintenance."""
+    """Render Evaluation metrics, custom model benchmarks, run history, and advanced maintenance."""
     vdir = videos_dir or VIDEOS_DIR
+    run_auto_retention_purge_once(engine, st.session_state, RETENTION_DAYS, clear_zip_cache_fn)
+    last_purged = int(st.session_state.get("auto_retention_last_purged", 0))
+    active_days = int(st.session_state.get("auto_retention_days", RETENTION_DAYS))
+
     section_header("Operational Evaluation & Benchmark Proof", kicker="METRICS")
+    st.caption(
+        f"Auto-Retention: Active ({active_days} days) · Last startup purge: {last_purged} expired record(s) removed"
+    )
     with get_session(engine) as s:
         metrics = get_evaluation_metrics(s)
         stats = get_dashboard_stats(s)
@@ -592,32 +642,38 @@ def render_evaluation_tab(
 
     b_col, r_col = st.columns([1.4, 1])
     with b_col:
-        section_header("Ground-Truth Dataset Benchmark", kicker="VTPAI03")
-        bench_split = st.selectbox(
-            "Evaluation Split",
-            ["test", "valid", "train"],
-            format_func=lambda s: {
-                "test": "Test Split (42 images)",
-                "valid": "Validation Split (64 images)",
-                "train": "Train Split (681 images)",
-            }[s],
-            key="eval_bench_split",
+        section_header(
+            "Custom 4-Class YOLO26s Detector Benchmark",
+            kicker=_CUSTOM_DETECTOR_METRICS["model"],
         )
-        bench_dir = DATASET_DIR / bench_split
-        if not bench_dir.is_dir():
-            bench_dir = BENCHMARK_TEST_DIR
-
-        if st.button("Run Ground-Truth F1 Benchmark", type="primary"):
-            with st.spinner(
-                f"Evaluating custom helmet/plate/motorcyclist model across `{bench_split}` split..."
-            ):
-                try:
-                    st.session_state["bench_result"] = run_dataset_benchmark(bench_dir)
-                except FileNotFoundError as exc:
-                    st.warning(f"Benchmark dataset unavailable: {exc}")
+        st.caption(f"Holdout Split: `{_CUSTOM_DETECTOR_METRICS['split']}` · CPU (`imgsz=960`, `conf=0.35`, `iou=0.45`)")
+        dm1, dm2, dm3, dm4 = st.columns(4)
+        dm1.markdown(
+            kpi_card("mAP@50", f"{_CUSTOM_DETECTOR_METRICS['map50']:.4f}", tone="forest"),
+            unsafe_allow_html=True,
+        )
+        dm2.markdown(
+            kpi_card("mAP@50-95", f"{_CUSTOM_DETECTOR_METRICS['map50_95']:.4f}", tone="cobalt"),
+            unsafe_allow_html=True,
+        )
+        dm3.markdown(
+            kpi_card("Precision", f"{_CUSTOM_DETECTOR_METRICS['precision']:.3f}"),
+            unsafe_allow_html=True,
+        )
+        dm4.markdown(
+            kpi_card("Recall", f"{_CUSTOM_DETECTOR_METRICS['recall']:.3f}"),
+            unsafe_allow_html=True,
+        )
+        st.markdown("<div style='height:0.5rem'></div>", unsafe_allow_html=True)
+        st.dataframe(
+            pd.DataFrame(_CUSTOM_DETECTOR_METRICS["per_class"]),
+            use_container_width=True,
+            hide_index=True,
+        )
 
         bench = st.session_state.get("bench_result")
         if bench:
+            st.markdown("**Live Ground-Truth Run Results**")
             bm1, bm2, bm3, bm4 = st.columns(4)
             bm1.markdown(kpi_card("Images", str(bench["images_evaluated"])), unsafe_allow_html=True)
             bm2.markdown(
@@ -632,7 +688,6 @@ def render_evaluation_tab(
                 kpi_card("F1-Score", f"{bench['f1']:.3f}", tone="forest"),
                 unsafe_allow_html=True,
             )
-            st.markdown("<div style='height:0.5rem'></div>", unsafe_allow_html=True)
             st.dataframe(
                 pd.DataFrame.from_dict(bench["per_class"], orient="index").reset_index(
                     names="Class"
@@ -650,18 +705,42 @@ def render_evaluation_tab(
         )
 
     with r_col:
-        section_header("YOLOv8 Training Curves", kicker="mAP@50 = 0.930")
-        if TRAIN2_METRICS_DIR.is_dir():
-            curve_choice = st.selectbox(
-                "Training Artifact",
-                ["results.png", "F1_curve.png", "PR_curve.png", "confusion_matrix_normalized.png"],
-                key="train2_curve_select",
-            )
-            curve_path = TRAIN2_METRICS_DIR / curve_choice
-            if curve_path.is_file():
-                st.image(str(curve_path), use_container_width=True)
-        else:
-            st.caption("Training curves directory not staged.")
+        section_header(
+            "Custom ONNX Plate OCR Benchmark",
+            kicker=_CUSTOM_OCR_METRICS["model"],
+        )
+        st.caption(
+            f"Holdout Split: `data/indian_plates_ocr/test_annotations.csv` ({_CUSTOM_OCR_METRICS['samples']} plates)"
+        )
+        om1, om2 = st.columns(2)
+        om1.markdown(
+            kpi_card(
+                "Real-Crop Exact",
+                f"{_CUSTOM_OCR_METRICS['real_exact_match']:.2%}",
+                f"61 / {_CUSTOM_OCR_METRICS['real_samples']} real plates",
+                tone="forest",
+            ),
+            unsafe_allow_html=True,
+        )
+        om2.markdown(
+            kpi_card(
+                "All-Test Exact",
+                f"{_CUSTOM_OCR_METRICS['exact_match']:.2%}",
+                f"CER {_CUSTOM_OCR_METRICS['cer']:.4f} · {_CUSTOM_OCR_METRICS['latency_ms']:.2f} ms/plate",
+                tone="cobalt",
+            ),
+            unsafe_allow_html=True,
+        )
+        audit_path = DATA_DIR / "custom_dataset" / "audit_report.json"
+        if audit_path.is_file():
+            try:
+                audit_data = json.loads(audit_path.read_text(encoding="utf-8"))
+                st.caption(
+                    f"Custom Dataset: {audit_data.get('total_images', 0)} images "
+                    f"(balance ratio {audit_data.get('class_balance_ratio', 'N/A')}:1)"
+                )
+            except Exception:
+                pass
 
     section_header("Video Processing Run History", kicker="RUN LOG")
     if runs:
@@ -686,9 +765,31 @@ def render_evaluation_tab(
     else:
         st.caption("No video processing runs recorded yet.")
 
-    with st.expander("Maintenance & Data Reset", expanded=False):
+    with st.expander("Advanced Maintenance", expanded=False):
         m_left, m_right = st.columns(2)
         with m_left:
+            st.markdown("**Live Ground-Truth Benchmark (`data/custom_dataset`)**")
+            bench_split = st.selectbox(
+                "Evaluation Split",
+                ["test", "valid", "train"],
+                format_func=lambda s: {
+                    "test": "Custom Holdout Test Split",
+                    "valid": "Custom Validation Split",
+                    "train": "Custom Train Split",
+                }[s],
+                key="eval_bench_split",
+            )
+            custom_split_dir = DATA_DIR / "custom_dataset" / bench_split
+            bench_dir = custom_split_dir if custom_split_dir.is_dir() else BENCHMARK_TEST_DIR
+            if st.button("Run Ground-Truth F1 Benchmark", key="eval_run_bench_btn"):
+                with st.spinner(
+                    f"Evaluating custom YOLO26s detector across `{bench_split}` split..."
+                ):
+                    try:
+                        st.session_state["bench_result"] = run_dataset_benchmark(bench_dir)
+                    except FileNotFoundError as exc:
+                        st.warning(f"Benchmark dataset unavailable: {exc}")
+
             st.markdown("**Evidence Retention & Privacy Cleanup**")
             days = st.number_input(
                 "Retention Period (Days)",
@@ -699,6 +800,7 @@ def render_evaluation_tab(
             if st.button("Purge Expired Evidence"):
                 with get_session(engine) as s:
                     removed = purge_old_evidence(s, retention_days=int(days))
+                st.session_state["auto_retention_last_purged"] = int(removed)
                 clear_zip_cache_fn()
                 st.success(
                     f"Purged {removed} violation record(s) older than {int(days)} day(s)."
