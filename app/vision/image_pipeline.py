@@ -121,15 +121,27 @@ def _finalize_image_motorcycle(
     matched_plate_boxes: list[list[float]],
     keep_boxes: list[list[float]],
     events: list[dict],
+    orig_img: Any = None,
+    coord_scale: tuple[float, float] = (1.0, 1.0),
 ) -> None:
     """Run ANPR once for a single-image motorcycle/motorcyclist and emit overlays, previews, and violations."""
-    fh, fw = frame.shape[:2]
-    bx1, by1, bx2, by2 = [max(0, round(x)) for x in bbox]
-    bx2, by2 = min(fw, bx2), min(fh, by2)
-    veh_crop = frame[by1:by2, bx1:bx2]
-
     matched_plate_boxes.extend(frame_plates)
-    local_plates = _map_frame_plates_to_veh_crop((0, frame_plates), 0, bbox)
+    sx, sy = coord_scale
+    use_orig = orig_img is not None and (sx > 1.01 or sy > 1.01)
+    src_img = orig_img if use_orig else frame
+    sh, sw = src_img.shape[:2]
+    bx1 = max(0, round(bbox[0] * (sx if use_orig else 1.0)))
+    by1 = max(0, round(bbox[1] * (sy if use_orig else 1.0)))
+    bx2 = min(sw, round(bbox[2] * (sx if use_orig else 1.0)))
+    by2 = min(sh, round(bbox[3] * (sy if use_orig else 1.0)))
+    veh_crop = src_img[by1:by2, bx1:bx2]
+
+    if use_orig:
+        scaled_bbox = [bbox[0] * sx, bbox[1] * sy, bbox[2] * sx, bbox[3] * sy]
+        scaled_plates = [[p[0] * sx, p[1] * sy, p[2] * sx, p[3] * sy] for p in frame_plates]
+        local_plates = _map_frame_plates_to_veh_crop((0, scaled_plates), 0, scaled_bbox)
+    else:
+        local_plates = _map_frame_plates_to_veh_crop((0, frame_plates), 0, bbox)
     api_key = get_proc_hook("PLATE_RECOGNIZER_API_KEY", PLATE_RECOGNIZER_API_KEY)
     anpr_res = recognize_plate(
         veh_crop,
@@ -245,9 +257,12 @@ def process_single_image(
         raise ValueError(f"Could not read image: {src}")
     source_hash = _compute_file_hash(src)
 
-    frame = resize_to_max_edge(img, MAX_FRAME_EDGE)
-    if low_light:
-        frame = apply_low_light_enhancement(frame)
+    orig_img = apply_low_light_enhancement(img) if low_light else img
+    frame = resize_to_max_edge(orig_img, MAX_FRAME_EDGE)
+    coord_scale = (
+        orig_img.shape[1] / max(1, frame.shape[1]),
+        orig_img.shape[0] / max(1, frame.shape[0]),
+    )
 
     db_engine = engine or get_default_engine()
     if save_to_db:
@@ -435,6 +450,8 @@ def process_single_image(
             matched_plate_boxes=matched_plate_boxes,
             keep_boxes=keep_boxes,
             events=events,
+            orig_img=orig_img,
+            coord_scale=coord_scale,
         )
 
     # Fallback for close-up/scooter motorcyclists detected by custom model when COCO missed Motorcycle
@@ -510,18 +527,26 @@ def process_single_image(
             matched_plate_boxes=matched_plate_boxes,
             keep_boxes=keep_boxes,
             events=events,
+            orig_img=orig_img,
+            coord_scale=coord_scale,
         )
 
     # Also run OCR on standalone full-frame plates not already matched to a motorcycle
     api_key = get_proc_hook("PLATE_RECOGNIZER_API_KEY", PLATE_RECOGNIZER_API_KEY)
+    sx, sy = coord_scale
+    use_orig = sx > 1.01 or sy > 1.01
+    p_src = orig_img if use_orig else frame
+    ph, pw = p_src.shape[:2]
     for p_idx, fp in enumerate(full_plate_boxes, start=1):
         if any(box_iou(fp, mp) >= 0.4 for mp in matched_plate_boxes):
             continue
-        px1, py1, px2, py2 = [max(0, round(x)) for x in fp]
-        px2, py2 = min(fw, px2), min(fh, py2)
+        px1 = max(0, round(fp[0] * (sx if use_orig else 1.0)))
+        py1 = max(0, round(fp[1] * (sy if use_orig else 1.0)))
+        px2 = min(pw, round(fp[2] * (sx if use_orig else 1.0)))
+        py2 = min(ph, round(fp[3] * (sy if use_orig else 1.0)))
         if px2 - px1 < 8 or py2 - py1 < 6:
             continue
-        p_crop = frame[py1:py2, px1:px2]
+        p_crop = p_src[py1:py2, px1:px2]
         p_res = recognize_plate(
             p_crop,
             plate_boxes=[[0, 0, px2 - px1, py2 - py1]],

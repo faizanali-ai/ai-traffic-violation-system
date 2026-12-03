@@ -69,8 +69,14 @@ class CustomPlateOCRReader:
         self._input_type = str(getattr(in_meta, "type", "tensor(uint8)")).lower()
 
     def _prepare_input(self, crop_bgr: np.ndarray) -> np.ndarray:
+        src_h, src_w = crop_bgr.shape[:2]
+        interp = (
+            cv2.INTER_LANCZOS4
+            if (src_w < self.img_width or src_h < self.img_height)
+            else cv2.INTER_AREA
+        )
         resized = cv2.resize(
-            crop_bgr, (self.img_width, self.img_height), interpolation=cv2.INTER_AREA
+            crop_bgr, (self.img_width, self.img_height), interpolation=interp
         )
         if self.image_color_mode == "grayscale":
             arr = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)[..., None]

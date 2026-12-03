@@ -15,6 +15,14 @@ from app.vision.associator import box_iou
 _LOGGER = logging.getLogger(__name__)
 
 
+def is_low_light_frame(frame_bgr: np.ndarray, threshold: float = 85.0) -> bool:
+    """Return True when mean grayscale luminance falls below threshold."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return False
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    return float(gray.mean()) < threshold
+
+
 def apply_low_light_enhancement(frame_bgr: np.ndarray, gamma: float = 1.4) -> np.ndarray:
     """Boost dim CCTV footage via LAB L-channel CLAHE + gamma LUT."""
     if frame_bgr is None or frame_bgr.size == 0:

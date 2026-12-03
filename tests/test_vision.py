@@ -408,3 +408,80 @@ def test_anpr_multiline_sort_weighted_conf_and_api_fallback(monkeypatch):
     assert res["plate_text"] == "TS09AB1234"
     # Weighted mean: (2*0.50 + 2*0.80 + 6*0.90) / 10 = 0.80
     assert res["ocr_confidence"] == 0.8
+
+
+def test_auto_low_light_and_native_res_plate_crop(tmp_path: Path, monkeypatch):
+    import cv2
+    import torch
+
+    import app.vision.processor as proc_mod
+    from app.vision.evidence import is_low_light_frame
+    from app.vision.image_pipeline import process_single_image
+    from app.vision.models_loader import CustomPlateOCRReader
+
+    assert is_low_light_frame(np.full((64, 64, 3), 40, dtype=np.uint8)) is True
+    assert is_low_light_frame(np.full((64, 64, 3), 140, dtype=np.uint8)) is False
+
+    # Verify tiny plate crop upscales smoothly (not blocky nearest/INTER_AREA)
+    cfg_path = tmp_path / "plate_config.yaml"
+    cfg_path.write_text(
+        "max_plate_slots: 10\nalphabet: 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_\n"
+        "pad_char: _\nimg_height: 70\nimg_width: 140\nimage_color_mode: rgb\n",
+        encoding="utf-8",
+    )
+
+    class _FakeSess:
+        def get_inputs(self):
+            return [type("M", (), {"name": "input", "shape": [None, 70, 140, 3], "type": "tensor(uint8)"})()]
+
+    reader = CustomPlateOCRReader(tmp_path / "dummy.onnx", cfg_path, session=_FakeSess())
+    grad = np.tile(np.linspace(20, 220, 40, dtype=np.uint8)[None, :, None], (20, 1, 3))
+    prepared = reader._prepare_input(grad)
+    assert prepared.shape == (1, 70, 140, 3)
+    # Smooth Lanczos4 interpolation produces > 40 distinct intensity steps across 140px
+    assert len(np.unique(prepared[0, 35, :, 0])) > 40
+
+    # Verify process_single_image crops plate at native resolution (>1280px) instead of downscaled frame
+    hi_res = np.full((1920, 2560, 3), 140, dtype=np.uint8)
+    img_path = tmp_path / "hires.jpg"
+    cv2.imwrite(str(img_path), hi_res)
+
+    seen_crop_widths: list[int] = []
+
+    class _Boxes:
+        def __init__(self, xyxy, cls_ids, confs):
+            self.xyxy = torch.tensor(xyxy, dtype=torch.float32)
+            self.cls = torch.tensor(cls_ids, dtype=torch.float32)
+            self.conf = torch.tensor(confs, dtype=torch.float32)
+
+        def __len__(self):
+            return len(self.xyxy)
+
+    class _CocoStub:
+        def __call__(self, _frame, **_kw):
+            # frame is resized to 1280x960 (scale = 0.5 of 2560x1920)
+            boxes = _Boxes([[200, 300, 600, 750], [260, 150, 420, 550]], [3, 0], [0.92, 0.90])
+            return [type("R", (), {"boxes": boxes})()]
+
+    class _CustomStub:
+        names = {0: "helmet", 1: "no_helmet", 2: "license_plate", 3: "motorcyclist"}
+
+        def __call__(self, inp, **_kw):
+            if isinstance(inp, list):
+                boxes = _Boxes([[40, 30, 140, 120], [100, 360, 260, 420]], [1, 2], [0.90, 0.92])
+                return [type("R", (), {"boxes": boxes})() for _ in inp]
+            return [type("R", (), {"boxes": None})()]
+
+    class _CapOCR:
+        def read_plate(self, crop):
+            seen_crop_widths.append(crop.shape[1])
+            return "MH12AB1234", 0.95
+
+    monkeypatch.setattr(proc_mod, "get_coco_image_model", lambda: _CocoStub())
+    monkeypatch.setattr(proc_mod, "get_custom_traffic_model", lambda: _CustomStub())
+    monkeypatch.setattr(proc_mod, "get_ocr_reader", lambda: _CapOCR())
+
+    process_single_image(img_path, save_to_db=False)
+    assert seen_crop_widths
+    # In 1280x960 frame the plate box width is 160px; at native 2560x1920 it must be ~320px
+    assert seen_crop_widths[0] >= 300

@@ -32,7 +32,7 @@ from app.db.database import (
     list_processing_runs,
     list_violations,
 )
-from app.vision.evidence import draw_annotations
+from app.vision.evidence import draw_annotations, is_low_light_frame
 from app.vision.processor import (
     extract_video_calibration_frame,
     generate_synthetic_test_video,
@@ -40,6 +40,31 @@ from app.vision.processor import (
 )
 
 _VIDEO_SUFFIXES = {".mp4", ".avi", ".mov", ".mkv"}
+
+
+def select_optimal_video_fps(native_fps: float, total_frames: int) -> tuple[float, bool]:
+    """Choose optimal (target_fps, every_frame) automatically for a video stream."""
+    safe_native = float(native_fps) if native_fps and native_fps > 0 else float(TARGET_ANALYSIS_FPS)
+    if 0 < int(total_frames) <= 150:
+        return (round(max(1.0, safe_native), 2), True)
+    return (round(max(1.0, min(safe_native, float(TARGET_ANALYSIS_FPS))), 2), False)
+
+
+def should_auto_run_signature(state: dict, key: str, sig: Any) -> bool:
+    """Return True once per unique input/config signature so Streamlit reruns do not re-trigger."""
+    if state.get(key) == sig:
+        return False
+    state[key] = sig
+    return True
+
+
+def _resolve_photo_low_light(img_path: Path, mode: str) -> bool:
+    if mode == "Force On":
+        return True
+    if mode == "Force Off":
+        return False
+    img = cv2.imread(str(img_path))
+    return is_low_light_frame(img) if img is not None else False
 
 
 def _deferred_file_bytes(file_path: str | Path) -> Callable[[], bytes]:
@@ -294,32 +319,45 @@ def render_photo_tab(
             ["Sample Traffic Photos", "Upload Photos"],
             key="photo_source_radio",
         )
-        cam_id = st.text_input("Camera ID", value=CAMERA_ID, key="photo_cam_id")
-        conf_thresh = st.slider(
-            "Detection Confidence",
-            0.20,
-            0.80,
-            float(CONFIDENCE_THRESHOLD),
-            0.05,
-            key="photo_conf",
+        cam_id = str(st.session_state.get("photo_cam_id", CAMERA_ID))
+        conf_thresh = float(st.session_state.get("photo_conf", CONFIDENCE_THRESHOLD))
+        low_light_mode = str(st.session_state.get("photo_low_light_mode", "Auto"))
+        privacy_blur = bool(st.session_state.get("photo_privacy_blur", True))
+        save_to_db = bool(st.session_state.get("photo_save_db", True))
+
+        st.info(
+            f"**Automated Scan Active**\n\n"
+            f"- Trigger: Auto-run on upload/select\n"
+            f"- Confidence: `{conf_thresh:.2f}` · Low-Light: `{low_light_mode}`\n"
+            f"- Privacy Blur: `{'ON' if privacy_blur else 'OFF'}` · Auto-Save: `{'ON' if save_to_db else 'OFF'}`"
         )
-        low_light = st.toggle(
-            "Low-Light Enhancement",
-            value=False,
-            help="Applies LAB CLAHE + Gamma 1.4 preprocessing for dim or nighttime photos.",
-            key="photo_low_light",
-        )
-        privacy_blur = st.toggle(
-            "Privacy Blur (Bystanders)",
-            value=True,
-            key="photo_privacy_blur",
-        )
-        save_to_db = st.toggle(
-            "Save Violations to Database",
-            value=True,
-            help="Persist detected violations, evidence images, and plate crops to Records & Evidence.",
-            key="photo_save_db",
-        )
+        with st.expander("Advanced Overrides", expanded=False):
+            cam_id = st.text_input("Camera ID", value=CAMERA_ID, key="photo_cam_id")
+            conf_thresh = st.slider(
+                "Detection Confidence",
+                0.20,
+                0.80,
+                float(CONFIDENCE_THRESHOLD),
+                0.05,
+                key="photo_conf",
+            )
+            low_light_mode = st.selectbox(
+                "Low-Light Mode",
+                ["Auto", "Force On", "Force Off"],
+                key="photo_low_light_mode",
+                help="Auto detects dim scenes and applies LAB CLAHE + Gamma 1.4 automatically.",
+            )
+            privacy_blur = st.toggle(
+                "Privacy Blur (Bystanders)",
+                value=True,
+                key="photo_privacy_blur",
+            )
+            save_to_db = st.toggle(
+                "Save Violations to Database",
+                value=True,
+                help="Persist detected violations, evidence images, and plate crops to Records & Evidence.",
+                key="photo_save_db",
+            )
 
     target_paths: list[Path] = []
     with right:
@@ -400,18 +438,25 @@ def render_photo_tab(
                     + ("..." if len(target_paths) > 5 else "")
                 )
 
-            p_b1, p_b2 = st.columns([1.4, 1.4])
-            if p_b1.button("Analyze Photo(s)", type="primary", key="run_photo_detect"):
+            photo_sig = (
+                tuple(str(p) for p in target_paths),
+                cam_id.strip() or CAMERA_ID,
+                float(conf_thresh),
+                low_light_mode,
+                bool(privacy_blur),
+                bool(save_to_db),
+            )
+            if should_auto_run_signature(st.session_state, "auto_photo_sig", photo_sig):
                 results_batch: list[dict] = []
                 with st.spinner(
-                    f"Running multi-model detection & ANPR on {len(target_paths)} photo(s)..."
+                    f"Auto-analyzing {len(target_paths)} photo(s)..."
                 ):
                     for img_p in target_paths:
                         res = process_single_image(
                             img_p,
                             camera_id=cam_id.strip() or CAMERA_ID,
                             conf_threshold=float(conf_thresh),
-                            low_light=low_light,
+                            low_light=_resolve_photo_low_light(img_p, low_light_mode),
                             privacy_blur=privacy_blur,
                             save_to_db=save_to_db,
                             engine=engine,
@@ -420,8 +465,9 @@ def render_photo_tab(
                 st.session_state["photo_results"] = results_batch
 
             if photo_source == "Upload Photos":
-                if p_b2.button("Clear Staged Uploads", key="del_uploaded_photos"):
+                if st.button("Clear Staged Uploads", key="del_uploaded_photos"):
                     removed_files = clear_staged_uploads_fn()
+                    st.session_state.pop("auto_photo_sig", None)
                     st.success(f"Deleted {removed_files} uploaded photo(s).")
                     st.rerun()
 
@@ -697,13 +743,29 @@ def render_video_tab(
             ).is_file():
                 video_path = Path(st.session_state["last_video_path"])
 
-    low_light_val = bool(st.session_state.get("vid_low_light", False))
+    low_light_mode = str(st.session_state.get("vid_low_light_mode", "Auto"))
     if video_path is not None and video_path.is_file():
         cal_frame, cal_meta = get_cached_calibration_frame(
-            str(video_path), video_path.stat().st_mtime_ns, low_light_val
+            str(video_path), video_path.stat().st_mtime_ns, False
         )
+        auto_low_light = is_low_light_frame(cal_frame) if cal_frame is not None else False
+        low_light = (
+            True
+            if low_light_mode == "Force On"
+            else (False if low_light_mode == "Force Off" else auto_low_light)
+        )
+        if low_light and cal_frame is not None:
+            cal_frame, cal_meta = get_cached_calibration_frame(
+                str(video_path), video_path.stat().st_mtime_ns, True
+            )
     else:
         cal_frame, cal_meta = (None, {})
+        low_light = low_light_mode == "Force On"
+
+    opt_fps, opt_every = select_optimal_video_fps(
+        float(cal_meta.get("native_fps", TARGET_ANALYSIS_FPS)) if cal_meta else float(TARGET_ANALYSIS_FPS),
+        int(cal_meta.get("total_frames", 0)) if cal_meta else 0,
+    )
 
     left, right = st.columns([1.05, 2.15])
     stop_line_y: int | None = None
@@ -711,75 +773,98 @@ def render_video_tab(
     red_light_active = True
 
     with left:
-        cam_id = st.text_input("Camera ID", value=CAMERA_ID, key="vid_cam_id")
-        conf_thresh = st.slider(
-            "Detection Confidence",
-            min_value=0.25,
-            max_value=0.75,
-            value=float(CONFIDENCE_THRESHOLD),
-            step=0.05,
-            key="vid_conf_slider",
-        )
-        every_frame = st.toggle(
-            "High-Precision Every-Frame (Zero Frame Skip)",
-            value=False,
-            help="Analyzes every frame (stride=1) for maximum tracking & violation accuracy; slower on CPU.",
-            key="vid_every_frame",
-        )
-        target_fps = st.slider(
-            "Target Analysis FPS",
-            min_value=1,
-            max_value=30,
-            value=int(TARGET_ANALYSIS_FPS),
-            step=1,
-            disabled=every_frame,
-            key="vid_target_fps",
-        )
-        low_light = st.toggle(
-            "Low-Light Enhancement (CLAHE + Gamma)",
-            value=False,
-            key="vid_low_light",
-        )
-        privacy_blur = st.toggle(
-            "Privacy Blur (Bystanders)",
-            value=True,
-            key="vid_privacy_blur",
+        cam_id = str(st.session_state.get("vid_cam_id", CAMERA_ID))
+        conf_thresh = float(st.session_state.get("vid_conf_slider", CONFIDENCE_THRESHOLD))
+        fps_mode = str(st.session_state.get("vid_fps_mode", "Auto"))
+        privacy_blur = bool(st.session_state.get("vid_privacy_blur", True))
+        every_frame = True if fps_mode == "Every-Frame" else (opt_every if fps_mode == "Auto" else False)
+        target_fps = (
+            float(st.session_state.get("vid_target_fps", opt_fps))
+            if fps_mode == "Custom FPS"
+            else opt_fps
         )
 
-        if cal_frame is not None and cal_meta:
-            fh = cal_meta["height"]
-            st.divider()
-            st.markdown("**Frame-1 Trajectory Calibration**")
-            enable_stop_line = st.checkbox(
-                "Enable Stop-Line Violation Check",
-                value=False,
-                key="vid_enable_stopline",
+        st.info(
+            f"**Automated Video Monitor**\n\n"
+            f"- Trigger: Auto-start on video select/upload\n"
+            f"- Confidence: `{conf_thresh:.2f}` · FPS: `{'Every-Frame' if every_frame else f'{target_fps:.0f} FPS'}`\n"
+            f"- Low-Light: `{'ON (Auto)' if (low_light_mode == 'Auto' and low_light) else low_light_mode}` · Privacy Blur: `{'ON' if privacy_blur else 'OFF'}`"
+        )
+        with st.expander("Advanced Overrides", expanded=False):
+            cam_id = st.text_input("Camera ID", value=CAMERA_ID, key="vid_cam_id")
+            conf_thresh = st.slider(
+                "Detection Confidence",
+                min_value=0.25,
+                max_value=0.75,
+                value=float(CONFIDENCE_THRESHOLD),
+                step=0.05,
+                key="vid_conf_slider",
             )
-            if enable_stop_line:
-                max_y = max(1, fh - 1)
-                if "vid_stopline_y" in st.session_state:
-                    st.session_state["vid_stopline_y"] = max(
-                        0, min(int(st.session_state["vid_stopline_y"]), max_y)
-                    )
-                stop_line_y = st.slider(
-                    "Stop-Line Y (px)",
-                    min_value=0,
-                    max_value=max_y,
-                    value=int(fh * 0.65),
-                    step=2,
-                    key="vid_stopline_y",
-                )
-            dir_choice = st.selectbox(
-                "Permitted Traffic Direction",
-                ["Disabled", "down", "up", "left", "right"],
-                key="vid_permitted_dir",
+            fps_mode = st.selectbox(
+                "Analysis FPS Mode",
+                ["Auto", "Every-Frame", "Custom FPS"],
+                key="vid_fps_mode",
             )
-            permitted_dir = None if dir_choice == "Disabled" else dir_choice
-            red_light_active = st.toggle(
-                "Assume Red Signal (when signal lamp not visible)",
+            custom_fps_val = st.slider(
+                "Custom Analysis FPS",
+                min_value=1,
+                max_value=30,
+                value=int(TARGET_ANALYSIS_FPS),
+                step=1,
+                disabled=(fps_mode != "Custom FPS"),
+                key="vid_target_fps",
+            )
+            every_frame = (
+                True
+                if fps_mode == "Every-Frame"
+                else (opt_every if fps_mode == "Auto" else False)
+            )
+            target_fps = float(custom_fps_val) if fps_mode == "Custom FPS" else opt_fps
+            low_light_mode = st.selectbox(
+                "Low-Light Mode",
+                ["Auto", "Force On", "Force Off"],
+                key="vid_low_light_mode",
+            )
+            privacy_blur = st.toggle(
+                "Privacy Blur (Bystanders)",
                 value=True,
-                key="vid_red_light",
+                key="vid_privacy_blur",
             )
+
+            if cal_frame is not None and cal_meta:
+                fh = cal_meta["height"]
+                st.divider()
+                st.markdown("**Frame-1 Trajectory Calibration**")
+                enable_stop_line = st.checkbox(
+                    "Enable Stop-Line Violation Check",
+                    value=False,
+                    key="vid_enable_stopline",
+                )
+                if enable_stop_line:
+                    max_y = max(1, fh - 1)
+                    if "vid_stopline_y" in st.session_state:
+                        st.session_state["vid_stopline_y"] = max(
+                            0, min(int(st.session_state["vid_stopline_y"]), max_y)
+                        )
+                    stop_line_y = st.slider(
+                        "Stop-Line Y (px)",
+                        min_value=0,
+                        max_value=max_y,
+                        value=int(fh * 0.65),
+                        step=2,
+                        key="vid_stopline_y",
+                    )
+                dir_choice = st.selectbox(
+                    "Permitted Traffic Direction",
+                    ["Disabled", "down", "up", "left", "right"],
+                    key="vid_permitted_dir",
+                )
+                permitted_dir = None if dir_choice == "Disabled" else dir_choice
+                red_light_active = st.toggle(
+                    "Assume Red Signal (when signal lamp not visible)",
+                    value=True,
+                    key="vid_red_light",
+                )
 
     with right:
         if video_path is None:
@@ -804,13 +889,20 @@ def render_video_tab(
                 use_container_width=True,
             )
 
-            btn_cols = st.columns([1.3, 1.1, 1.1] if video_source == "Upload Video" else [1.5, 1.5])
-            if btn_cols[0].button(
-                "Start Video Analysis",
-                type="primary",
-                disabled=is_running,
-                key="vid_start_btn",
-            ):
+            vid_sig = (
+                str(video_path),
+                int(cal_meta.get("total_frames", 0)),
+                cam_id.strip() or CAMERA_ID,
+                float(conf_thresh),
+                bool(every_frame),
+                float(target_fps),
+                bool(low_light),
+                bool(privacy_blur),
+                stop_line_y,
+                permitted_dir,
+                bool(red_light_active),
+            )
+            if not is_running and should_auto_run_signature(st.session_state, "auto_video_sig", vid_sig):
                 run_id = job_manager.start_video_job(
                     video_path=video_path,
                     camera_id=cam_id.strip() or CAMERA_ID,
@@ -826,7 +918,8 @@ def render_video_tab(
                 st.session_state["active_video_run_id"] = run_id
                 st.rerun()
 
-            if btn_cols[1].button(
+            btn_cols = st.columns([1.2, 1.2] if video_source == "Upload Video" else [1.5, 1.5])
+            if btn_cols[0].button(
                 "Stop / Cancel Job",
                 disabled=not is_running,
                 key="vid_cancel_btn",
@@ -834,7 +927,7 @@ def render_video_tab(
                 job_manager.cancel()
                 st.warning("Cancellation requested...")
 
-            if video_source == "Upload Video" and btn_cols[2].button(
+            if video_source == "Upload Video" and btn_cols[1].button(
                 "Delete Staged Video",
                 disabled=is_running,
                 key="vid_delete_btn",
@@ -842,7 +935,7 @@ def render_video_tab(
                 removed = clear_staged_uploads_fn(
                     subdir="video_uploads",
                     nonce_key="video_uploader_nonce",
-                    result_keys=("last_video_path",),
+                    result_keys=("last_video_path", "auto_video_sig"),
                 )
                 st.success(f"Deleted {removed} staged video(s).")
                 st.rerun()

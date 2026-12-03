@@ -333,6 +333,22 @@ def test_corrupt_video_shows_error_and_delete_button_and_caches_calibration(
         def toggle(self, *args, **kwargs):
             return kwargs.get("value", False)
 
+        def selectbox(self, *args, **kwargs):
+            opts = kwargs.get("options") or (args[1] if len(args) > 1 else ["Auto"])
+            return opts[0]
+
+        def expander(self, *args, **kwargs):
+            return _DummyCtx()
+
+        def markdown(self, *args, **kwargs):
+            pass
+
+        def divider(self):
+            pass
+
+        def checkbox(self, *args, **kwargs):
+            return kwargs.get("value", False)
+
         def error(self, msg, *args, **kwargs):
             errors.append(msg)
 
@@ -368,8 +384,21 @@ def test_corrupt_video_shows_error_and_delete_button_and_caches_calibration(
         def toggle(self, *args, **kwargs):
             return kwargs.get("value", False)
 
+        def selectbox(self, *args, **kwargs):
+            opts = kwargs.get("options") or (args[1] if len(args) > 1 else ["Auto"])
+            return opts[0]
+
+        def expander(self, *args, **kwargs):
+            return _DummyCtx()
+
+        def markdown(self, *args, **kwargs):
+            pass
+
         def divider(self):
             pass
+
+        def checkbox(self, *args, **kwargs):
+            return kwargs.get("value", False)
 
         def info(self, *args, **kwargs):
             pass
@@ -385,9 +414,6 @@ def test_corrupt_video_shows_error_and_delete_button_and_caches_calibration(
             pass
 
         def rerun(self, **kwargs):
-            pass
-
-        def markdown(self, *args, **kwargs):
             pass
 
     monkeypatch.setattr(vm, "st", _FakeSt())
@@ -551,3 +577,22 @@ def test_local_date_range_to_utc_and_records_csv_sanitization(tmp_path: Path, mo
     csv_text = csv_dl["data"].decode("utf-8")
     assert "'=HYPERLINK" in csv_text
     assert "\n=HYPERLINK" not in csv_text and ",=HYPERLINK" not in csv_text
+
+
+def test_automated_photo_and_video_scan_helpers():
+    import app.dashboard.views_monitor as vm
+
+    fps_short, every_short = vm.select_optimal_video_fps(native_fps=30.0, total_frames=90)
+    assert every_short is True
+    assert fps_short == 30.0
+
+    fps_long, every_long = vm.select_optimal_video_fps(native_fps=30.0, total_frames=900)
+    assert every_long is False
+    assert fps_long == 10.0
+
+    state: dict = {}
+    sig_a = ("a.jpg", "CAM_01", 0.4, "Auto", True, True)
+    sig_b = ("b.jpg", "CAM_01", 0.4, "Auto", True, True)
+    assert vm.should_auto_run_signature(state, "auto_photo_sig", sig_a) is True
+    assert vm.should_auto_run_signature(state, "auto_photo_sig", sig_a) is False
+    assert vm.should_auto_run_signature(state, "auto_photo_sig", sig_b) is True

@@ -39,14 +39,14 @@ def validate_plate_text(
 
 
 def preprocess_plate_crop(crop_bgr: np.ndarray) -> np.ndarray:
-    """Normalize plate crop height to 80-140px and apply LAB CLAHE + mild sharpening."""
+    """Normalize plate crop height to 80-140px with smooth Lanczos4/Area resampling and gentle CLAHE."""
     if crop_bgr is None or crop_bgr.size == 0:
         return crop_bgr
     h, w = crop_bgr.shape[:2]
     target_h = 80 if h < 80 else (140 if h > 140 else h)
     if target_h != h and h > 0:
         scale = target_h / float(h)
-        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        interp = cv2.INTER_LANCZOS4 if scale > 1.0 else cv2.INTER_AREA
         resized = cv2.resize(
             crop_bgr,
             (max(1, round(w * scale)), target_h),
@@ -56,11 +56,9 @@ def preprocess_plate_crop(crop_bgr: np.ndarray) -> np.ndarray:
         resized = crop_bgr
     lab = cv2.cvtColor(resized, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(4, 4))
     l_eq = clahe.apply(l_ch)
-    enhanced = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
-    kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], dtype=np.float32)
-    return cv2.filter2D(enhanced, -1, kernel)
+    return cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
 
 
 def _sort_and_aggregate_ocr_hits(ocr_hits: Sequence[Any]) -> tuple[str, float]:
