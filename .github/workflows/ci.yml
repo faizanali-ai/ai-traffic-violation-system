@@ -7,9 +7,8 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  lint-and-test:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -19,21 +18,28 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: requirements.txt
 
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install system runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libgl1 libglib2.0-0
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest ruff
 
-      - name: Run Ruff lint checks
+      - name: Run Ruff lint check
         run: ruff check .
 
-      - name: Run unit & mocked integration tests
-        run: |
-          pytest tests/test_db.py tests/test_dashboard.py tests/test_vision.py tests/test_processor.py tests/test_custom_training_pipeline.py \
-            -k "not (test_synthetic_video_and_process_video or test_job_manager_background_and_cancel or test_process_single_image_and_benchmark_subset)" \
-            -v
+      - name: Run pytest suite
+        run: pytest tests/ -v
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t ai-traffic-violation-system:ci .

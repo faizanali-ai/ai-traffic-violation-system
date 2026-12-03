@@ -1,0 +1,18 @@
+services:
+  traffic-control-room:
+    build: .
+    container_name: traffic-control-room
+    ports:
+      - "8501:8501"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - DATABASE_URL=sqlite:////app/data/traffic_violations.db
+    volumes:
+      - traffic_data:/app/data
+      - ./data/models:/app/data/models:ro
+    restart: unless-stopped
+
+volumes:
+  traffic_data:

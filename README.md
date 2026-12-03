@@ -117,3 +117,14 @@ Optional `.env` keys (the system runs 100% locally without external API keys):
 - **Occlusion & Lighting**: Heavy overlapping riders or severe nighttime glare can lower recall; enabling **Low-Light Mode** helps in dim CCTV scenes.
 - **Perspective Calibration**: Stop-line and wrong-side rules depend on Frame-1 calibration matching camera orientation.
 - **Privacy & Human Oversight**: Bystander Privacy Blur obscures uninvolved pedestrians; evidence retention cleanup purges expired records; no automated fines or legal determinations are issued.
+
+## Docker Quick Start
+
+Ensure your trained weights (`yolo26s.pt`, `custom_violation_yolo26s.onnx`, `custom_indian_plate_ocr.onnx`, `plate_config.yaml`) are staged in `data/models/`, then start the Control Room:
+
+```bash
+cp -n .env.example .env
+docker compose up --build -d
+```
+
+Open http://localhost:8501 in your browser. Runtime SQLite data and generated evidence persist in the `traffic_data` Docker volume, while `./data/models` is mounted read-only.

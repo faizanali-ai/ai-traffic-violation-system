@@ -613,8 +613,9 @@ def test_phase_b_legacy_models_and_easyocr_removed():
     for legacy_file in ("traffic_helmet_plate.pt", "helmet_verify.pt", "plate_fallback.pt"):
         assert not (models_dir / legacy_file).exists(), f"{legacy_file} should be deleted"
 
-    reader = ml.get_ocr_reader()
-    assert isinstance(reader, ml.CustomPlateOCRReader)
+    if cfg.CUSTOM_OCR_ONNX_PATH.is_file() and cfg.CUSTOM_OCR_CONFIG_PATH.is_file():
+        reader = ml.get_ocr_reader()
+        assert isinstance(reader, ml.CustomPlateOCRReader)
 
 
 def test_config_defaults_step3():
