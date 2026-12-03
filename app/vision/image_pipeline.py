@@ -29,9 +29,7 @@ from app.vision.models_loader import (
     classify_helmet_label,
     get_coco_image_model,
     get_custom_traffic_model,
-    get_helmet_verify_model,
     get_ocr_reader,
-    get_plate_fallback_model,
 )
 from app.vision.persistence_bridge import (
     _compute_file_hash,
@@ -117,7 +115,6 @@ def _finalize_image_motorcycle(
     privacy_blur: bool,
     save_to_db: bool,
     ocr_reader: Any,
-    plate_fallback: Any,
     overlay_tracks: list[dict],
     detections_summary: list[dict],
     plate_previews: list[dict],
@@ -138,7 +135,7 @@ def _finalize_image_motorcycle(
         veh_crop,
         plate_boxes=local_plates,
         ocr_reader=ocr_reader,
-        fallback_plate_model=plate_fallback,
+        fallback_plate_model=None,
         api_key=api_key,
     )
 
@@ -209,7 +206,7 @@ def _finalize_image_motorcycle(
                 privacy_blur=privacy_blur,
                 blur_boxes=blur_boxes,
                 ocr_reader=ocr_reader,
-                fallback_plate_model=plate_fallback,
+                fallback_plate_model=None,
                 source_video_id=source_video_id,
                 source_hash=source_hash,
                 keep_boxes=bike_keep_boxes,
@@ -259,8 +256,6 @@ def process_single_image(
 
     coco_det_model = get_proc_hook("get_coco_image_model", get_coco_image_model)()
     custom_model = get_proc_hook("get_custom_traffic_model", get_custom_traffic_model)()
-    verify_model = get_proc_hook("get_helmet_verify_model", get_helmet_verify_model)()
-    plate_fallback = get_proc_hook("get_plate_fallback_model", get_plate_fallback_model)()
     ocr_reader = get_proc_hook("get_ocr_reader", get_ocr_reader)()
     videos_dir = Path(get_proc_hook("VIDEOS_DIR", VIDEOS_DIR))
 
@@ -369,7 +364,7 @@ def process_single_image(
             crops.append(rcrop)
             crop_items.append((idx + 1, item))
 
-    batch_out = run_batched_roi_models(crops, custom_model, verify_model)
+    batch_out = run_batched_roi_models(crops, custom_model)
     events: list[dict] = []
     overlay_tracks: list[dict] = []
     detections_summary: list[dict] = []
@@ -434,7 +429,6 @@ def process_single_image(
             privacy_blur=privacy_blur,
             save_to_db=save_to_db,
             ocr_reader=ocr_reader,
-            plate_fallback=plate_fallback,
             overlay_tracks=overlay_tracks,
             detections_summary=detections_summary,
             plate_previews=plate_previews,
@@ -468,22 +462,6 @@ def process_single_image(
             for nhb, nhc in full_no_helmet_boxes
             if box_ioa(nhb, mbox) >= 0.50
         ]
-        if verify_model is not None:
-            with INFERENCE_LOCK:
-                v_res = verify_model(mcrop, conf=0.25, verbose=False)[0]
-            if v_res.boxes is not None and len(v_res.boxes) > 0:
-                for b, cid, cf in zip(
-                    v_res.boxes.xyxy.cpu().numpy(),
-                    v_res.boxes.cls.cpu().numpy().astype(int),
-                    v_res.boxes.conf.cpu().numpy(),
-                ):
-                    v_list.append(
-                        (
-                            classify_helmet_label(str(verify_model.names.get(cid, ""))),
-                            float(cf),
-                            [float(x) for x in b],
-                        )
-                    )
 
         riders = match_persons_inside_box(mbox, persons)
         if needs_triple_riding_recheck(len(riders)):
@@ -526,7 +504,6 @@ def process_single_image(
             privacy_blur=privacy_blur,
             save_to_db=save_to_db,
             ocr_reader=ocr_reader,
-            plate_fallback=plate_fallback,
             overlay_tracks=overlay_tracks,
             detections_summary=detections_summary,
             plate_previews=plate_previews,

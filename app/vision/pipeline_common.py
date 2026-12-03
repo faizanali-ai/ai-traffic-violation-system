@@ -155,9 +155,9 @@ def match_persons_inside_box(
 
 
 def run_batched_roi_models(
-    crops: list[np.ndarray], custom_model: Any, verify_model: Any
+    crops: list[np.ndarray], custom_model: Any
 ) -> list[tuple[list, list, list]]:
-    """Run custom helmet/no-helmet/plate detector (+ optional verifier) in one batched pass each."""
+    """Run custom 4-class helmet/no-helmet/plate detector in one batched pass."""
     if not crops:
         return []
     with INFERENCE_LOCK:
@@ -166,13 +166,8 @@ def run_batched_roi_models(
             if custom_model is not None
             else [None] * len(crops)
         )
-        verify_preds = (
-            verify_model(crops, conf=0.25, verbose=False)
-            if verify_model is not None
-            else [None] * len(crops)
-        )
     outputs = []
-    for c_res, v_res in zip(custom_preds, verify_preds):
+    for c_res in custom_preds:
         helmets: list[tuple[list[float], float]] = []
         plates: list[list[float]] = []
         v_list: list[tuple[str, float, list[float]]] = []
@@ -192,15 +187,6 @@ def run_batched_roi_models(
                     v_list.append(("no_helmet", float(cf), box))
                 elif "plate" in cname:
                     plates.append(box)
-
-        if v_res is not None and v_res.boxes is not None and len(v_res.boxes) > 0:
-            for b, cid, cf in zip(
-                v_res.boxes.xyxy.cpu().numpy(),
-                v_res.boxes.cls.cpu().numpy().astype(int),
-                v_res.boxes.conf.cpu().numpy(),
-            ):
-                lbl = classify_helmet_label(str(verify_model.names.get(cid, "")))
-                v_list.append((lbl, float(cf), [float(x) for x in b]))
 
         outputs.append((helmets, plates, v_list))
     return outputs

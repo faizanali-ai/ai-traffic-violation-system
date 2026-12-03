@@ -13,10 +13,7 @@ from app.config import (
     COCO_MODEL_PATH,
     CUSTOM_OCR_CONFIG_PATH,
     CUSTOM_OCR_ONNX_PATH,
-    CUSTOM_TRAFFIC_MODEL_PATH,
     CUSTOM_VIOLATION_MODEL_PATH,
-    HELMET_VERIFY_MODEL_PATH,
-    PLATE_FALLBACK_MODEL_PATH,
 )
 
 _MODEL_LOCK = threading.Lock()
@@ -134,7 +131,8 @@ def _get_yolo(key: str, path: Any):
         if key not in _CACHE:
             from ultralytics import YOLO
 
-            _CACHE[key] = YOLO(str(path))
+            p_str = str(path)
+            _CACHE[key] = YOLO(p_str, task="detect") if p_str.endswith(".onnx") else YOLO(p_str)
         return _CACHE[key]
 
 
@@ -148,32 +146,15 @@ def get_coco_image_model():
 
 
 def get_custom_violation_model():
-    """Return custom 4-class YOLO26s detector if staged at CUSTOM_VIOLATION_MODEL_PATH, else None."""
+    """Return custom 4-class YOLO26s detector staged at CUSTOM_VIOLATION_MODEL_PATH."""
     if not CUSTOM_VIOLATION_MODEL_PATH.is_file():
-        return None
+        raise FileNotFoundError(f"Custom violation detector not found: {CUSTOM_VIOLATION_MODEL_PATH}")
     return _get_yolo("custom_violation", CUSTOM_VIOLATION_MODEL_PATH)
 
 
 def get_custom_traffic_model():
-    """Prefer 100% custom 4-class violation model when present; otherwise use legacy checkpoint."""
-    custom_v = get_custom_violation_model()
-    if custom_v is not None:
-        return custom_v
-    return _get_yolo("custom_traffic", CUSTOM_TRAFFIC_MODEL_PATH)
-
-
-def get_helmet_verify_model():
-    """Return auxiliary helmet verifier only when custom 4-class detector is not active."""
-    if CUSTOM_VIOLATION_MODEL_PATH.is_file():
-        return None
-    return _get_yolo("helmet_verify", HELMET_VERIFY_MODEL_PATH)
-
-
-def get_plate_fallback_model():
-    """Return auxiliary plate detector only when custom 4-class detector is not active."""
-    if CUSTOM_VIOLATION_MODEL_PATH.is_file():
-        return None
-    return _get_yolo("plate_fallback", PLATE_FALLBACK_MODEL_PATH)
+    """Alias for the 100% custom 4-class violation detector."""
+    return get_custom_violation_model()
 
 
 def get_custom_plate_ocr() -> CustomPlateOCRReader | None:
@@ -188,17 +169,14 @@ def get_custom_plate_ocr() -> CustomPlateOCRReader | None:
         return _CACHE["custom_ocr"]
 
 
-def get_ocr_reader():
-    """Prefer custom ONNX plate OCR when staged; otherwise fall back to EasyOCR."""
+def get_ocr_reader() -> CustomPlateOCRReader:
+    """Return the custom ONNX plate OCR reader."""
     custom_ocr = get_custom_plate_ocr()
-    if custom_ocr is not None:
-        return custom_ocr
-    with _MODEL_LOCK:
-        if "ocr" not in _CACHE:
-            import easyocr
-
-            _CACHE["ocr"] = easyocr.Reader(["en"], gpu=False, verbose=False)
-        return _CACHE["ocr"]
+    if custom_ocr is None:
+        raise FileNotFoundError(
+            f"Custom ONNX OCR artifacts not found: {CUSTOM_OCR_ONNX_PATH}, {CUSTOM_OCR_CONFIG_PATH}"
+        )
+    return custom_ocr
 
 
 def reset_coco_tracker(model: Any = None) -> None:

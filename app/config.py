@@ -45,14 +45,5 @@ CUSTOM_OCR_ONNX_PATH = Path(
 CUSTOM_OCR_CONFIG_PATH = Path(
     os.getenv("CUSTOM_OCR_CONFIG_PATH", str(MODELS_DIR / "plate_config.yaml"))
 )
-CUSTOM_TRAFFIC_MODEL_PATH = Path(
-    os.getenv("CUSTOM_TRAFFIC_MODEL_PATH", str(MODELS_DIR / "traffic_helmet_plate.pt"))
-)
-HELMET_VERIFY_MODEL_PATH = Path(
-    os.getenv("HELMET_VERIFY_MODEL_PATH", str(MODELS_DIR / "helmet_verify.pt"))
-)
-PLATE_FALLBACK_MODEL_PATH = Path(
-    os.getenv("PLATE_FALLBACK_MODEL_PATH", str(MODELS_DIR / "plate_fallback.pt"))
-)
 
 PLATE_RECOGNIZER_API_KEY = os.getenv("PLATE_RECOGNIZER_API_KEY", "")

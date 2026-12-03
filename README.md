@@ -16,23 +16,21 @@ Traffic Photo (Photo Detection) / Uploaded Traffic Video (Live Video Monitoring)
   │     ├── COCO YOLO26s (+ BoT-SORT GMC + High-Precision Every-Frame / Adaptive FPS Stride for video)
   │     ├── Geometry (+ Velocity-Coherence for video) Rider Associator
   │     │     ├── Smart Gating (rider_count == 2 -> low-conf triple-riding ROI pass)
-  │     │     ├── Batched Zoomed ROI Fusion (train2 + HF helmet verifier)
-  │     │     └── Fallback Motorcyclist Matching (person overlap + per-head verification)
+  │     │     ├── Batched Zoomed ROI Detection (custom 4-class YOLO26s)
+  │     │     └── Fallback Motorcyclist Matching (person overlap + per-head detection)
   │     └── Video Temporal Engine: Sliding-Window Voter (>= 3 of 5) + Trajectory Analyzer + Best-Frame Selector
-  ├── ANPR (train2 -> Koushim fallback -> EasyOCR / optional Plate Recognizer API)
+  ├── ANPR (custom 4-class plate box -> custom ONNX CCT Plate OCR / optional Plate Recognizer API)
   ├── Privacy Blur + Annotated Evidence Frame (+ ffmpeg H.264 Clip & Output Video)
   └── SQLite WAL (SQLAlchemy) <-> 7-Tab Streamlit Control Room (@st.fragment Live Polling)
 ```
 
-## Technology Stack & Pre-Trained Models
+## Technology Stack & Custom Models
 
 | Component | Model / Library | License / Notes |
 |---|---|---|
 | Vehicle & Person Tracking | Ultralytics `yolo26s.pt` + BoT-SORT (`sparseOptFlow` GMC) | AGPL-3.0 / Ultralytics |
-| Helmet, Plate & Motorcyclist | `traffic_helmet_plate.pt` (YOLOv8, Roboflow dataset) | CC BY 4.0 |
-| Helmet Verification | `sharathhhhh/safetyHelmet-detection-yolov8` (`helmet_verify.pt`) | Public HuggingFace weights |
-| Plate Localization Fallback | `Koushim/yolov8-license-plate-detection` (`plate_fallback.pt`) | Public HuggingFace weights |
-| OCR / ANPR | EasyOCR (`en`, CPU) + optional Plate Recognizer API | Apache-2.0 / API |
+| Helmet, No-Helmet, Plate & Motorcyclist | Custom 4-class `custom_violation_yolo26s.pt` / `.onnx` (trained from `yolo26s.pt`) | 100% Project-Owned |
+| OCR / ANPR | Custom CCT `custom_indian_plate_ocr.onnx` + `plate_config.yaml` (ONNX Runtime CPU) + optional Plate Recognizer API | 100% Project-Owned |
 | Backend & Persistence | Python 3.12, OpenCV, SQLAlchemy 2.x (SQLite WAL), `ffmpeg` | Local |
 | Dashboard & Charts | Streamlit + Plotly + Pandas | 7-Tab Interactive Control Room (`Overview`, `Photo Detection`, `Live Video Monitoring`, `Violation Records`, `Evidence Gallery`, `Verification`, `Evaluation & Settings`) |
 
@@ -102,11 +100,16 @@ Optional `.env` keys (the system runs 100% locally without external API keys):
 
 ## Benchmark & Evaluation Summary
 
-Evaluated locally on the 42-image labeled benchmark (`data/benchmark_test/`, `conf=0.35`, `iou=0.45`):
-- **Overall**: Precision `0.8991`, Recall `0.9412`, F1 `0.9197`
-- **`helmet`**: Precision `0.9221`, Recall `0.9181`, F1 `0.9201`
-- **`license_plate`**: Precision `0.9312`, Recall `0.9623`, F1 `0.9465`
-- **`motorcyclist`**: Precision `0.8380`, Recall `0.9427`, F1 `0.8873`
+### Custom 4-Class Detector (`custom_violation_yolo26s.pt`, CPU holdout `test` split: 233 images / 862 boxes, `imgsz=960`, `conf=0.35`, `iou=0.45`)
+- **Overall**: `mAP@50` `0.7764`, `mAP@50-95` `0.4218`, Precision `0.808`, Recall `0.831`
+- **`helmet`**: Precision `0.8158`, Recall `0.8239`, F1 `0.8198`, `mAP@50` `0.7625`
+- **`no_helmet`**: Precision `0.7266`, Recall `0.7209`, F1 `0.7237`, `mAP@50` `0.6401`
+- **`license_plate`**: Precision `0.8716`, Recall `0.8899`, F1 `0.8807`, `mAP@50` `0.8550`
+- **`motorcyclist`**: Precision `0.8186`, Recall `0.8878`, F1 `0.8518`, `mAP@50` `0.8480`
+
+### Custom ONNX Indian Plate OCR (`custom_indian_plate_ocr.onnx`, CPU holdout `test` split: 1,643 samples)
+- **Overall**: Exact-Match Accuracy `31.10%` (`511/1643`), CER `0.1498`, Avg Latency `4.83 ms/plate`
+- **Real-Crop Subset**: Exact-Match Accuracy `42.66%` (`61/143`)
 
 ## Known Limitations & Responsible AI Safeguards
 

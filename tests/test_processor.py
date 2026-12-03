@@ -214,7 +214,7 @@ def test_process_video_violation_blur_and_best_plate_stubbed(tmp_path: Path, mon
             return [type("Res", (), {"boxes": boxes})()]
 
     class _CustomStub:
-        names = {0: "helmet", 1: "license_plate"}
+        names = {0: "helmet", 1: "no_helmet", 2: "license_plate"}
 
         def __init__(self):
             self.calls = 0
@@ -223,16 +223,13 @@ def test_process_video_violation_blur_and_best_plate_stubbed(tmp_path: Path, mon
             # Crop ROI starts around x=62, y=41; rider 1 is ~[33..83], rider 2 is ~[93..143]
             self.calls += 1
             if self.calls == 1:
-                boxes = _Boxes([[35, 30, 80, 80], [80, 180, 150, 210]], [0, 1], [0.85, 0.90])
+                boxes = _Boxes(
+                    [[35, 30, 80, 80], [95, 25, 140, 80], [80, 180, 150, 210]],
+                    [0, 1, 2],
+                    [0.85, 0.89, 0.90],
+                )
             else:
-                boxes = _Boxes([[35, 30, 80, 80]], [0], [0.85])
-            return [type("Res", (), {"boxes": boxes})() for _ in crops]
-
-    class _VerifyStub:
-        names = {0: "helmet", 1: "without helmet"}
-
-        def __call__(self, crops, **_kw):
-            boxes = _Boxes([[35, 30, 80, 80], [95, 25, 140, 80]], [0, 1], [0.80, 0.89])
+                boxes = _Boxes([[35, 30, 80, 80], [95, 25, 140, 80]], [0, 1], [0.85, 0.89])
             return [type("Res", (), {"boxes": boxes})() for _ in crops]
 
     class _OCRStub:
@@ -242,8 +239,6 @@ def test_process_video_violation_blur_and_best_plate_stubbed(tmp_path: Path, mon
     monkeypatch.setattr(proc_mod, "get_coco_model", lambda: _CocoStub())
     monkeypatch.setattr(proc_mod, "get_coco_image_model", lambda: lambda *a, **k: [type("R", (), {"boxes": None})()])
     monkeypatch.setattr(proc_mod, "get_custom_traffic_model", lambda: _CustomStub())
-    monkeypatch.setattr(proc_mod, "get_helmet_verify_model", lambda: _VerifyStub())
-    monkeypatch.setattr(proc_mod, "get_plate_fallback_model", lambda: None)
     monkeypatch.setattr(proc_mod, "get_ocr_reader", lambda: _OCRStub())
     monkeypatch.setattr(proc_mod, "reset_coco_tracker", lambda *_a, **_k: None)
 
@@ -357,27 +352,19 @@ def test_process_single_image_fallback_standalone_plate_and_single_anpr(
             return [type("R", (), {"boxes": boxes})()]
 
     class _CustomStub:
-        names = {0: "helmet", 1: "license_plate", 2: "motorcyclist"}
+        names = {0: "helmet", 1: "no_helmet", 2: "license_plate", 3: "motorcyclist"}
 
         def __call__(self, _frame, **_kw):
             boxes = _Boxes(
                 [
                     [80, 60, 260, 290],    # motorcyclist
                     [100, 75, 145, 120],   # helmet on rider 1
+                    [175, 75, 220, 120],   # no_helmet on rider 2
                     [420, 200, 500, 230],  # standalone license_plate
                 ],
-                [2, 0, 1],
-                [0.90, 0.86, 0.88],
+                [3, 0, 1, 2],
+                [0.90, 0.86, 0.90, 0.88],
             )
-            return [type("R", (), {"boxes": boxes})()]
-
-    class _VerifyStub:
-        names = {0: "helmet", 1: "without helmet"}
-
-        def __call__(self, _crop, **_kw):
-            # Relative to mbox [80, 60, 260, 290]:
-            # rider 1 head ~ [15..75, 10..87], rider 2 head ~ [90..150, 10..87]
-            boxes = _Boxes([[20, 15, 65, 60], [95, 15, 140, 60]], [0, 1], [0.85, 0.90])
             return [type("R", (), {"boxes": boxes})()]
 
     class _CountingOCRStub:
@@ -391,8 +378,6 @@ def test_process_single_image_fallback_standalone_plate_and_single_anpr(
     ocr_stub = _CountingOCRStub()
     monkeypatch.setattr(proc_mod, "get_coco_image_model", lambda: _CocoDetStub())
     monkeypatch.setattr(proc_mod, "get_custom_traffic_model", lambda: _CustomStub())
-    monkeypatch.setattr(proc_mod, "get_helmet_verify_model", lambda: _VerifyStub())
-    monkeypatch.setattr(proc_mod, "get_plate_fallback_model", lambda: None)
     monkeypatch.setattr(proc_mod, "get_ocr_reader", lambda: ocr_stub)
 
     engine = create_db_engine(f"sqlite:///{tmp_path / 'fallback.db'}")
@@ -460,8 +445,6 @@ def test_calibration_frame_and_every_frame_video_precision(tmp_path: Path, monke
     monkeypatch.setattr(proc_mod, "get_coco_model", lambda: _NoBoxCocoStub())
     monkeypatch.setattr(proc_mod, "get_coco_image_model", lambda: lambda *a, **k: [type("R", (), {"boxes": None})()])
     monkeypatch.setattr(proc_mod, "get_custom_traffic_model", lambda: None)
-    monkeypatch.setattr(proc_mod, "get_helmet_verify_model", lambda: None)
-    monkeypatch.setattr(proc_mod, "get_plate_fallback_model", lambda: None)
     monkeypatch.setattr(proc_mod, "get_ocr_reader", lambda: None)
     monkeypatch.setattr(proc_mod, "reset_coco_tracker", lambda *_a, **_k: None)
 
@@ -527,33 +510,22 @@ def test_single_image_dual_violations_safe_vehicle_upsert_and_fallback_counts(
             return [type("R", (), {"boxes": boxes})()]
 
     class _CustomStub:
-        names = {0: "helmet", 1: "license_plate", 2: "motorcyclist"}
+        names = {0: "helmet", 1: "no_helmet", 2: "license_plate", 3: "motorcyclist"}
 
         def __call__(self, inp, **_kw):
             # Batch call on ROI vs full image
             if isinstance(inp, list):
-                return [type("R", (), {"boxes": _Boxes([[80, 190, 150, 220]], [1], [0.9])})() for _ in inp]
+                boxes = _Boxes([[95, 25, 145, 85], [80, 190, 150, 220]], [1, 2], [0.88, 0.90])
+                return [type("R", (), {"boxes": boxes})() for _ in inp]
             # Full image also detects an unmatched fallback motorcyclist at [310, 120, 420, 300] with helmet
             boxes = _Boxes(
                 [
                     [310, 120, 420, 300],
                     [340, 130, 385, 170],
                 ],
-                [2, 0],
+                [3, 0],
                 [0.88, 0.85],
             )
-            return [type("R", (), {"boxes": boxes})()]
-
-    class _VerifyStub:
-        names = {0: "helmet", 1: "without helmet"}
-
-        def __call__(self, inp, **_kw):
-            if isinstance(inp, list):
-                # Rider 2 unhelmeted inside ROI
-                boxes = _Boxes([[95, 25, 145, 85]], [1], [0.88])
-                return [type("R", (), {"boxes": boxes})() for _ in inp]
-            # Fallback motorcyclist has helmet
-            boxes = _Boxes([[30, 15, 75, 60]], [0], [0.85])
             return [type("R", (), {"boxes": boxes})()]
 
     class _OCRStub:
@@ -567,8 +539,6 @@ def test_single_image_dual_violations_safe_vehicle_upsert_and_fallback_counts(
     ocr_stub = _OCRStub()
     monkeypatch.setattr(proc_mod, "get_coco_image_model", lambda: _CocoDetStub())
     monkeypatch.setattr(proc_mod, "get_custom_traffic_model", lambda: _CustomStub())
-    monkeypatch.setattr(proc_mod, "get_helmet_verify_model", lambda: _VerifyStub())
-    monkeypatch.setattr(proc_mod, "get_plate_fallback_model", lambda: None)
     monkeypatch.setattr(proc_mod, "get_ocr_reader", lambda: ocr_stub)
 
     engine = create_db_engine(f"sqlite:///{tmp_path / 'dual.db'}")
@@ -648,17 +618,10 @@ def test_video_dual_violations_dedup_count_and_rolling_cap(tmp_path: Path, monke
             return [type("R", (), {"boxes": boxes})()]
 
     class _CustomStub:
-        names = {0: "helmet", 1: "license_plate"}
+        names = {0: "helmet", 1: "no_helmet", 2: "license_plate"}
 
         def __call__(self, crops, **_kw):
-            boxes = _Boxes([[80, 180, 150, 210]], [1], [0.9])
-            return [type("R", (), {"boxes": boxes})() for _ in crops]
-
-    class _VerifyStub:
-        names = {0: "helmet", 1: "without helmet"}
-
-        def __call__(self, crops, **_kw):
-            boxes = _Boxes([[95, 25, 145, 85]], [1], [0.9])
+            boxes = _Boxes([[95, 25, 145, 85], [80, 180, 150, 210]], [1, 2], [0.9, 0.9])
             return [type("R", (), {"boxes": boxes})() for _ in crops]
 
     class _OCRStub:
@@ -668,8 +631,6 @@ def test_video_dual_violations_dedup_count_and_rolling_cap(tmp_path: Path, monke
     monkeypatch.setattr(proc_mod, "get_coco_model", lambda: _CocoStub())
     monkeypatch.setattr(proc_mod, "get_coco_image_model", lambda: lambda *a, **k: [type("R", (), {"boxes": None})()])
     monkeypatch.setattr(proc_mod, "get_custom_traffic_model", lambda: _CustomStub())
-    monkeypatch.setattr(proc_mod, "get_helmet_verify_model", lambda: _VerifyStub())
-    monkeypatch.setattr(proc_mod, "get_plate_fallback_model", lambda: None)
     monkeypatch.setattr(proc_mod, "get_ocr_reader", lambda: _OCRStub())
     monkeypatch.setattr(proc_mod, "reset_coco_tracker", lambda *_a, **_k: None)
 

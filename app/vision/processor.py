@@ -8,9 +8,7 @@ from app.vision.models_loader import (
     get_coco_image_model,
     get_coco_model,
     get_custom_traffic_model,
-    get_helmet_verify_model,
     get_ocr_reader,
-    get_plate_fallback_model,
     reset_coco_tracker,
 )
 from app.vision.persistence_bridge import (
@@ -40,9 +38,7 @@ __all__ = [
     "get_coco_image_model",
     "get_coco_model",
     "get_custom_traffic_model",
-    "get_helmet_verify_model",
     "get_ocr_reader",
-    "get_plate_fallback_model",
     "process_single_image",
     "process_video",
     "reset_coco_tracker",

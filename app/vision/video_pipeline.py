@@ -34,9 +34,7 @@ from app.vision.models_loader import (
     get_coco_image_model,
     get_coco_model,
     get_custom_traffic_model,
-    get_helmet_verify_model,
     get_ocr_reader,
-    get_plate_fallback_model,
     reset_coco_tracker,
 )
 from app.vision.persistence_bridge import _compute_file_hash, _persist_violation
@@ -203,8 +201,6 @@ def process_video(
         coco_model = get_proc_hook("get_coco_model", get_coco_model)()
         coco_det_model = get_proc_hook("get_coco_image_model", get_coco_image_model)()
         custom_model = get_proc_hook("get_custom_traffic_model", get_custom_traffic_model)()
-        verify_model = get_proc_hook("get_helmet_verify_model", get_helmet_verify_model)()
-        plate_fallback = get_proc_hook("get_plate_fallback_model", get_plate_fallback_model)()
         ocr_reader = get_proc_hook("get_ocr_reader", get_ocr_reader)()
         reset_fn = get_proc_hook("reset_coco_tracker", reset_coco_tracker)
         reset_fn(coco_model)
@@ -284,7 +280,7 @@ def process_video(
                 privacy_blur=privacy_blur,
                 blur_boxes=blur_boxes,
                 ocr_reader=ocr_reader,
-                fallback_plate_model=plate_fallback,
+                fallback_plate_model=None,
                 source_video_id=source_video_id,
                 source_hash=source_hash,
                 keep_boxes=keep_boxes,
@@ -436,7 +432,7 @@ def process_video(
                             batch_items.append({**item, "riders": riders})
                             batch_crops.append(rcrop)
 
-                batch_outputs = run_batched_roi_models(batch_crops, custom_model, verify_model)
+                batch_outputs = run_batched_roi_models(batch_crops, custom_model)
                 for item, (helmets, plates, v_list) in zip(batch_items, batch_outputs):
                     tid = item["motorcycle"]["track_id"]
                     rx1, ry1, _, _ = item["roi_bbox"]

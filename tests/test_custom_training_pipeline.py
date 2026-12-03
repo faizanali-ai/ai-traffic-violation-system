@@ -403,8 +403,6 @@ def test_custom_onnx_ocr_backend_and_single_4class_detector_interface(
 
     monkeypatch.setattr(proc_mod, "get_coco_image_model", lambda: _CocoStub())
     monkeypatch.setattr(proc_mod, "get_custom_traffic_model", lambda: _Custom4ClassStub())
-    monkeypatch.setattr(proc_mod, "get_helmet_verify_model", lambda: None)
-    monkeypatch.setattr(proc_mod, "get_plate_fallback_model", lambda: None)
     monkeypatch.setattr(proc_mod, "get_ocr_reader", lambda: reader)
 
     engine = create_db_engine(f"sqlite:///{tmp_path / 'c4.db'}")
@@ -588,7 +586,32 @@ def test_colab_notebooks_mount_drive_and_persist_outputs():
         "stage1_scratch",
         "stage2_real_ft",
         "best.keras",
+        "--save-dir",
+        "Erfc",
+        "Erf",
     ):
         assert required in ocr_code, f"Missing {required!r} in train_custom_plate_ocr.ipynb"
     assert "tokenizer_params" not in ocr_code
     assert "transformer_params" not in ocr_code
+
+
+def test_phase_b_legacy_models_and_easyocr_removed():
+    import app.config as cfg
+    import app.vision.models_loader as ml
+
+    for removed_attr in (
+        "CUSTOM_TRAFFIC_MODEL_PATH",
+        "HELMET_VERIFY_MODEL_PATH",
+        "PLATE_FALLBACK_MODEL_PATH",
+    ):
+        assert not hasattr(cfg, removed_attr), f"{removed_attr} should be removed from app.config"
+
+    for removed_fn in ("get_helmet_verify_model", "get_plate_fallback_model"):
+        assert not hasattr(ml, removed_fn), f"{removed_fn} should be removed from models_loader"
+
+    models_dir = Path(__file__).resolve().parents[1] / "data" / "models"
+    for legacy_file in ("traffic_helmet_plate.pt", "helmet_verify.pt", "plate_fallback.pt"):
+        assert not (models_dir / legacy_file).exists(), f"{legacy_file} should be deleted"
+
+    reader = ml.get_ocr_reader()
+    assert isinstance(reader, ml.CustomPlateOCRReader)
